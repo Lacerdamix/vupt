@@ -55,6 +55,8 @@ struct Ivars {
     shown: RefCell<Vec<usize>>,
     change_count: Cell<NSInteger>,
     paused: Cell<bool>,
+    /// Havia um app ignorado em foco no tick anterior.
+    ignored_front: Cell<bool>,
 }
 
 define_class!(
@@ -217,26 +219,39 @@ impl Controller {
     /// Roda a cada POLL_SECS. Só lê o conteúdo quando o contador muda.
     fn tick(&self) {
         let ivars = self.ivars();
-        let pasteboard = NSPasteboard::generalPasteboard();
-        let count = pasteboard.changeCount();
-        if ivars.change_count.replace(count) == count || ivars.paused.get() {
-            return;
-        }
-        let secret = pasteboard.types().is_some_and(|types| {
-            types.iter().any(|t| SECRET_TYPES.contains(&t.to_string().as_str()))
-        });
-        let ignored_app = NSWorkspace::sharedWorkspace()
+        // Vale o app em foco agora ou no tick anterior: quem copia no gerenciador de senhas
+        // e troca de app antes do próximo tick não pode escapar do filtro.
+        let ignored_now = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
             .and_then(|app| app.bundleIdentifier())
-            .is_some_and(|id| IGNORE_APPS.contains(&id.to_string().as_str()));
-        if secret || ignored_app {
+            .is_some_and(|id| is_ignored(&id.to_string()));
+        let ignored_app = ivars.ignored_front.replace(ignored_now) || ignored_now;
+
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let count = pasteboard.changeCount();
+        if ivars.change_count.replace(count) == count || ivars.paused.get() || ignored_app {
             return;
         }
+        // Lê o texto antes de checar as marcas: se o conteúdo mudar no meio, o contador
+        // muda e descartamos, em vez de gravar um texto conferido contra as marcas de outro.
         let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) else { return };
+        let secret = pasteboard.types().is_none_or(|types| {
+            types.iter().any(|t| SECRET_TYPES.contains(&t.to_string().as_str()))
+        });
+        let from_ignored = pasteboard
+            .stringForType(ns_string!("org.nspasteboard.source"))
+            .is_some_and(|id| is_ignored(&id.to_string()));
+        if secret || from_ignored || pasteboard.changeCount() != count {
+            return; // se mudou no meio, o próximo tick confere de novo
+        }
         if ivars.store.borrow_mut().push(&text.to_string()) && ivars.panel.isVisible() {
             self.refilter();
         }
     }
+}
+
+fn is_ignored(bundle_id: &str) -> bool {
+    IGNORE_APPS.contains(&bundle_id)
 }
 
 /// Uma linha para a lista: sem quebras e sem o texto inteiro.
@@ -316,6 +331,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
         shown: RefCell::new(Vec::new()),
         change_count: Cell::new(NSPasteboard::generalPasteboard().changeCount()),
         paused: Cell::new(false),
+        ignored_front: Cell::new(false),
     });
     let controller: Retained<Controller> = unsafe { msg_send![super(this), init] };
 
