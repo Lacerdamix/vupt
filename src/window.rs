@@ -321,8 +321,11 @@ impl Controller {
         let home = home();
         let mut items = sys::leftovers(&home, &id, "");
         let by_id = items.len();
-        let by_name = sys::leftovers(&home, "", &name);
-        items.extend(by_name.into_iter().filter(|item| !id.eq_ignore_ascii_case(&name) || by_id == 0));
+        for item in sys::leftovers(&home, "", &name) {
+            if !items.iter().any(|known| known.path == item.path) {
+                items.push(item);
+            }
+        }
         items.insert(0, sys::Item { path, size });
         ivars.scan.borrow_mut()[DETAIL] = items;
         ivars.mode.set(DETAIL);
