@@ -365,6 +365,11 @@ unsafe extern "C-unwind" fn poll(_timer: *mut CFRunLoopTimer, _: *mut c_void) {
     CONTROLLER.with(|c| c.get().map(|c| c.tick()));
 }
 
+/// Quantos itens há no histórico (0 com o clipboard desligado).
+pub fn count() -> usize {
+    CONTROLLER.with(|c| c.get().map_or(0, |c| c.ivars().store.borrow().items.len()))
+}
+
 /// Abre ou fecha o painel. Chamado pelo event tap, que roda no run loop principal.
 pub fn toggle() {
     CONTROLLER.with(|c| c.get().map(|c| c.toggle()));

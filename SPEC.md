@@ -229,11 +229,11 @@ Pedido em 2026-12-23, a partir do mockup do manual da marca (`brand/Manual-de-ma
 
 | Seção | O que mostra | Estado |
 |---|---|---|
-| Overview | Cartões de entrada para as outras seções, com um número de resumo em cada | a fazer |
+| Overview | Cartões de entrada para as outras seções, com um número de resumo em cada | feito |
 | Windows | Lista de janelas abertas e ajustes do alternador | alternador pronto; tela a fazer |
 | Clipboard | Histórico com busca, fixar e apagar itens | histórico pronto; tela a fazer |
 | Storage | Caches, maiores arquivos, desinstalador com restos; sempre lista antes e manda para a Lixeira | a fazer |
-| Memory | Uso de memória e CPU, processos que mais consomem, encerrar processo | a fazer |
+| Memory | Uso de memória, processos que mais consomem | feito (só leitura; encerrar processo e CPU total a fazer) |
 | Settings | Atalhos, abrir no login, apps ignorados (edita o `config.toml`) | arquivo pronto; tela a fazer |
 
 Regras que continuam: nada apaga sozinho, nada sai para a rede, só a pasta do usuário. A janela só consome enquanto está aberta; fechada, o app volta a ser só o ícone na barra.

@@ -7,6 +7,8 @@ mod hotkeys;
 mod permissions;
 mod store;
 mod switcher;
+mod sys;
+mod window;
 
 use objc2::{sel, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
@@ -36,6 +38,7 @@ fn main() {
         }
     }
     let menu = NSMenu::new(mtm);
+    window::init(mtm, &menu, &app);
     if config::get().clipboard_enabled {
         clipboard::init(mtm, &menu);
     }
@@ -65,7 +68,16 @@ fn main() {
     menu.addItem(&quit);
     item.setMenu(Some(&menu));
 
+    if let Ok(dir) = std::env::var("VUPT_SNAPSHOT") {
+        window::snapshot(&dir);
+        return;
+    }
     permissions::when_trusted(hotkeys::install);
+
+    // Aberto pelo Finder ou por Apps, mostra a janela; no login (--background), só o ícone.
+    if !std::env::args().any(|arg| arg == "--background") {
+        window::show();
+    }
 
     app.run();
 }

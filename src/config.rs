@@ -220,7 +220,7 @@ pub fn sync_login_item() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.lacerdamix.vupt</string>
-<key>ProgramArguments</key><array><string>{exe}</string></array>
+<key>ProgramArguments</key><array><string>{exe}</string><string>--background</string></array>
 <key>RunAtLoad</key><true/>
 </dict></plist>
 "#
