@@ -172,9 +172,13 @@ pub fn app_dirs(home: &Path) -> [PathBuf; 2] {
 /// melhor deixar um resto para trás do que levar dados de outro app.
 /// ponytail: não olha Group Containers (compartilhados entre apps) nem subpastas de fabricante.
 pub fn leftovers(home: &Path, id: &str, name: &str) -> Vec<Item> {
-    let safe = |text: &str| !text.is_empty() && !text.starts_with('.') && !text.contains('/');
+    // O disco não diferencia maiúsculas: "Com.Apple.x" abriria a pasta de "com.apple.x".
+    let safe = |text: &str| {
+        !text.is_empty() && !text.starts_with('.') && !text.contains('/') && !text.to_lowercase().starts_with("com.apple")
+    };
+    let id_chars = id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
     let mut names = Vec::new();
-    if safe(id) && id.contains('.') {
+    if safe(id) && id.contains('.') && id_chars {
         for folder in ["Application Support", "Caches", "Logs", "HTTPStorages", "WebKit", "Containers", "Application Scripts"] {
             names.push(format!("{folder}/{id}"));
         }
@@ -305,6 +309,9 @@ mod tests {
         ]);
         assert!(leftovers(&home, "", "").is_empty());
         assert!(leftovers(&home, "../x", "a/b").is_empty());
+        fs::create_dir_all(home.join("Library/Caches/com.apple.coisa")).unwrap();
+        assert!(leftovers(&home, "Com.Apple.coisa", "com.apple.coisa").is_empty());
+        assert!(leftovers(&home, "br.teste.coisá", "").is_empty());
         assert!(can_trash_app(&home.join("Applications/Coisa.app"), &home));
         assert!(!can_trash_app(&home.join("Applications/pasta"), &home));
         assert!(!can_trash_app(&home.join("Documentos/sub/Coisa.app"), &home));

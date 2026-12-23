@@ -314,22 +314,20 @@ impl Controller {
         // O identificador é só o que o app declara. Se for da Apple ou se outro app
         // (instalado ou aberto) declara o mesmo, não procura restos por ele.
         // ponytail: não valida a assinatura do app (SecStaticCode); fazer se isso virar produto.
-        let id = if id.starts_with("com.apple.") || id_is_shared(&id, &path) { String::new() } else { id };
+        let id = if id_is_shared(&id, &path) { String::new() } else { id };
         let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let mut items = sys::leftovers(&home(), &id, &name);
+        // Vêm marcados o app e os restos achados pelo identificador; os achados só pelo nome
+        // (que pode coincidir com o de outro app) ficam para a pessoa marcar.
+        let home = home();
+        let mut items = sys::leftovers(&home, &id, "");
+        let by_id = items.len();
+        let by_name = sys::leftovers(&home, "", &name);
+        items.extend(by_name.into_iter().filter(|item| !id.eq_ignore_ascii_case(&name) || by_id == 0));
         items.insert(0, sys::Item { path, size });
         ivars.scan.borrow_mut()[DETAIL] = items;
         ivars.mode.set(DETAIL);
         self.render_storage(None);
-        // Vêm marcados o app e os restos com o identificador dele; os achados só pelo nome
-        // (que pode coincidir com o de outro app) ficam para a pessoa marcar.
-        let marks: Vec<bool> = ivars.scan.borrow()[DETAIL]
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                i == 0 || (!id.is_empty() && item.path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&id)))
-            })
-            .collect();
+        let marks = (0..ivars.scan.borrow()[DETAIL].len()).map(|i| i <= by_id).collect();
         ivars.checked.replace(marks);
         self.draw_rows();
         self.update_foot(None);
@@ -553,7 +551,7 @@ fn id_is_shared(id: &str, path: &Path) -> bool {
     };
     workspace.URLsForApplicationsWithBundleIdentifier(&ns_id).iter().any(|url| other(Some(url)))
         || workspace.runningApplications().iter().any(|app| {
-            app.bundleIdentifier().is_some_and(|running| running.to_string() == id) && other(app.bundleURL())
+            app.bundleIdentifier().is_some_and(|running| running.to_string().eq_ignore_ascii_case(id)) && other(app.bundleURL())
         })
 }
 
