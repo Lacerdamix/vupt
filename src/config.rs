@@ -205,7 +205,8 @@ impl Config {
 }
 
 /// Cria ou remove o LaunchAgent conforme `launch_at_login`. Vale a partir do próximo login.
-/// ponytail: LaunchAgent em vez de SMAppService, que exige o .app (marco 9).
+/// ponytail: LaunchAgent em vez de SMAppService: funciona com ou sem o .app e não pede
+/// outro crate. O caminho gravado é o do executável atual, então rode a partir de /Applications.
 pub fn sync_login_item() {
     let path = home().join("Library/LaunchAgents/com.lacerdamix.vupt.plist");
     if !get().launch_at_login {

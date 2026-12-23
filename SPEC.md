@@ -92,7 +92,7 @@ Regras da faxina:
 | Armazenamento | `rusqlite` (bundled) **ou** arquivo append-only + `serde` | SQLite facilita busca e limite; arquivo é mais leve |
 | Config | leitor próprio em `config.rs` | sem `serde` + `toml`: o arquivo só tem `chave = valor` |
 | Logs | `tracing` + `tracing-subscriber` (desligado no release) | |
-| Empacotamento | `cargo-bundle` (ou script próprio) + `codesign` | gerar o `.app` |
+| Empacotamento | `./bundle.sh` + `codesign` | gerar o `.app` |
 
 **Evitar:** `tauri`, `egui`/`eframe` (puxa GPU e renderer próprio, sobe a RAM), `tokio` (não precisa de async aqui).
 
