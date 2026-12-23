@@ -8,12 +8,12 @@ mod permissions;
 mod store;
 mod switcher;
 
-use objc2::{sel, MainThreadMarker};
+use objc2::{sel, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar,
+    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
     NSVariableStatusItemLength,
 };
-use objc2_foundation::ns_string;
+use objc2_foundation::{ns_string, NSData, NSSize};
 
 fn main() {
     let mtm = MainThreadMarker::new().expect("precisa rodar na thread principal");
@@ -23,8 +23,17 @@ fn main() {
 
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
-        // ponytail: letra no lugar do ícone; trocar por imagem quando houver icon.icns
-        button.setTitle(ns_string!("V"));
+        // Símbolo do kit de marca (brand/), embutido para valer também fora do .app.
+        // Template: o sistema pinta conforme o tema claro ou escuro.
+        let png = include_bytes!("../brand/macOS/MenuBarIcon.imageset/menu@2x.png");
+        match NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(png)) {
+            Some(icon) => {
+                icon.setSize(NSSize::new(18.0, 18.0));
+                icon.setTemplate(true);
+                button.setImage(Some(&icon));
+            }
+            None => button.setTitle(ns_string!("V")),
+        }
     }
     let menu = NSMenu::new(mtm);
     if config::get().clipboard_enabled {

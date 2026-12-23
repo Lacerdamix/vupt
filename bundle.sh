@@ -9,7 +9,13 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp target/release/vupt "$APP/Contents/MacOS/vupt"
-# ponytail: sem icon.icns; o app não aparece no Dock, só no Finder e nos Ajustes.
+RES=$APP/Contents/Resources
+mkdir -p "$RES"
+# Ícone: Vupt.icon traz as versões clara e escura (macOS 26); sem o Xcode, vai o .icns do kit.
+if ! xcrun actool brand/macOS/Vupt.icon --compile "$RES" --app-icon Vupt --platform macosx \
+    --minimum-deployment-target 13.0 --output-partial-info-plist target/icon.plist >/dev/null 2>&1; then
+    cp brand/macOS/vupt.icns "$RES/Vupt.icns"
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -17,6 +23,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>com.lacerdamix.vupt</string>
 <key>CFBundleName</key><string>Vupt</string>
 <key>CFBundleExecutable</key><string>vupt</string>
+<key>CFBundleIconFile</key><string>Vupt</string>
+<key>CFBundleIconName</key><string>Vupt</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>$VERSION</string>

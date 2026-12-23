@@ -1,0 +1,27 @@
+{
+  "color": {
+    "carbon": "#111113",
+    "graphite": "#242428",
+    "volt": "#C8FA75",
+    "cloud": "#F5F5F3",
+    "muted": "#A1A1AA"
+  },
+  "radius": {
+    "small": 8,
+    "medium": 12,
+    "large": 20
+  },
+  "spacing": [
+    4,
+    8,
+    12,
+    16,
+    24,
+    32
+  ],
+  "font": {
+    "brand": "Inter Display Bold",
+    "interface": "SF Pro",
+    "mono": "Geist Mono"
+  }
+}
