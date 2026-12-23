@@ -30,6 +30,19 @@ fn main() {
     if config::get().clipboard_enabled {
         clipboard::init(mtm, &menu);
     }
+    if config::get().config_error {
+        // Sem ação, o item aparece desabilitado: serve de aviso.
+        let warn = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                ns_string!("Erro no config.toml: clipboard desligado"),
+                None,
+                ns_string!(""),
+            )
+        };
+        menu.addItem(&warn);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
     config::sync_login_item();
     // Sem alvo, a ação sobe até o NSApplication, que responde a terminate:.
     let quit = unsafe {

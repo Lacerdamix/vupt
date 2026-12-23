@@ -3,7 +3,10 @@
 //! listas em uma linha), sem serde + toml. Trocar pelos crates se o arquivo ganhar tabelas
 //! aninhadas ou listas em várias linhas.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -50,19 +53,32 @@ pub struct Config {
     pub include_minimized: bool,
     pub show_window_titles: bool,
     pub launch_at_login: bool,
+    /// Algo no arquivo não foi entendido. O clipboard fica desligado: sem saber o que o
+    /// dono pediu (apps ignorados, desligar a captura), não se guarda nada.
+    pub config_error: bool,
 }
 
 pub fn get() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
         let path = home().join(".config/vupt/config.toml");
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            // Primeira execução: deixa o arquivo pronto para editar.
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let _ = std::fs::write(&path, DEFAULT);
-            String::new()
-        });
-        Config::from_toml(&text)
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Config::from_toml(&text),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // Primeira execução: deixa o arquivo pronto para editar, sem nunca
+                // passar por cima de um que já exista.
+                let _ = std::fs::create_dir_all(path.parent().unwrap());
+                if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) {
+                    let _ = file.write_all(DEFAULT.as_bytes());
+                }
+                Config::from_toml("")
+            }
+            Err(e) => {
+                // Arquivo existe mas não dá para ler: não se sabe o que o dono pediu.
+                eprintln!("vupt: config: não deu para ler {}: {e}", path.display());
+                Config { clipboard_enabled: false, config_error: true, ..Config::from_toml("") }
+            }
+        }
     })
 }
 
@@ -70,8 +86,8 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").expect("HOME não definido"))
 }
 
-/// `seção.chave` → valor cru.
-fn parse(text: &str) -> HashMap<String, String> {
+/// `seção.chave` → valor cru. `bad` marca linha que não foi entendida.
+fn parse(text: &str, bad: &Cell<bool>) -> HashMap<String, String> {
     let mut section = String::new();
     let mut map = HashMap::new();
     for line in text.lines() {
@@ -90,7 +106,8 @@ fn parse(text: &str) -> HashMap<String, String> {
         } else if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = name.trim().to_string();
         } else if !line.is_empty() {
-            eprintln!("vupt: config: linha ignorada: {line}");
+            eprintln!("vupt: config: linha não entendida: {line}");
+            bad.set(true);
         }
     }
     map
@@ -137,15 +154,18 @@ fn switcher_hotkey(v: &str) -> Option<Hotkey> {
 
 impl Config {
     fn from_toml(text: &str) -> Config {
-        let (user, default) = (parse(text), parse(DEFAULT));
+        let bad = Cell::new(false);
+        let (user, default) = (parse(text, &bad), parse(DEFAULT, &Cell::new(false)));
         for key in user.keys().filter(|k| !default.contains_key(*k)) {
             eprintln!("vupt: config: chave desconhecida: {key}");
+            bad.set(true);
         }
-        // Valor ausente ou inválido cai no padrão, com aviso.
+        // Valor ausente cai no padrão; valor inválido também, mas marca o erro.
         fn get<T>(
             user: &HashMap<String, String>,
             default: &HashMap<String, String>,
             key: &str,
+            bad: &Cell<bool>,
             read: impl Fn(&str) -> Option<T>,
         ) -> T {
             user.get(key)
@@ -153,27 +173,34 @@ impl Config {
                     let value = read(v);
                     if value.is_none() {
                         eprintln!("vupt: config: valor inválido em {key}: {v}");
+                        bad.set(true);
                     }
                     value
                 })
                 .unwrap_or_else(|| read(&default[key]).expect("padrão válido"))
         }
-        let flag = |key| get(&user, &default, key, |v| v.parse::<bool>().ok());
-        let number = |key| get(&user, &default, key, |v| v.parse::<usize>().ok());
-        Config {
+        let flag = |key| get(&user, &default, key, &bad, |v| v.parse::<bool>().ok());
+        let number = |key| get(&user, &default, key, &bad, |v| v.parse::<usize>().ok());
+        let mut config = Config {
             clipboard_enabled: flag("clipboard.enabled"),
-            clipboard_hotkey: get(&user, &default, "clipboard.hotkey", hotkey),
+            clipboard_hotkey: get(&user, &default, "clipboard.hotkey", &bad, hotkey),
             max_items: number("clipboard.max_items").max(1),
             // Piso de 100 ms: abaixo disso é só CPU gasta.
             poll_secs: number("clipboard.poll_ms").max(100) as f64 / 1000.0,
-            ignore_apps: get(&user, &default, "clipboard.ignore_apps", list),
+            ignore_apps: get(&user, &default, "clipboard.ignore_apps", &bad, list),
             ignore_concealed: flag("clipboard.ignore_concealed"),
             switcher_enabled: flag("switcher.enabled"),
-            switcher_hotkey: get(&user, &default, "switcher.hotkey", switcher_hotkey),
+            switcher_hotkey: get(&user, &default, "switcher.hotkey", &bad, switcher_hotkey),
             include_minimized: flag("switcher.include_minimized"),
             show_window_titles: flag("switcher.show_window_titles"),
             launch_at_login: flag("general.launch_at_login"),
+            config_error: false,
+        };
+        if bad.get() {
+            config.config_error = true;
+            config.clipboard_enabled = false;
         }
+        config
     }
 }
 
@@ -221,6 +248,7 @@ mod tests {
         assert_eq!(c.switcher_hotkey, Hotkey { keycode: 48, mods: CGEventFlags::MaskAlternate });
         assert_eq!(c.ignore_apps.len(), 4);
         assert!(!c.launch_at_login);
+        assert!(c.clipboard_enabled && !c.config_error);
 
         let c = Config::from_toml(
             "[clipboard]\nmax_items = 50 # comentário\nignore_apps = [\"a.b\", \"c#d\"]\n\
@@ -232,6 +260,12 @@ mod tests {
         assert_eq!(c.poll_secs, 0.1);
         assert_eq!(c.switcher_hotkey, Hotkey { keycode: 48, mods: CGEventFlags::MaskCommand });
         assert!(c.switcher_enabled); // "talvez" não é bool
+        assert!(c.config_error && !c.clipboard_enabled); // erro no arquivo: não captura
+
+        // Lista em várias linhas não é entendida: melhor desligar do que ignorar a lista.
+        let c = Config::from_toml("[clipboard]\nignore_apps = [\n\"a.b\",\n]\n");
+        assert!(c.config_error && !c.clipboard_enabled);
+        assert!(!Config::from_toml("[clipboard]\nmax_items = 9\n").config_error);
         assert!(switcher_hotkey("\"alt+shift+tab\"").is_none());
     }
 }
