@@ -29,7 +29,9 @@ PLIST
 # Com um certificado de verdade a permissão de Acessibilidade sobrevive a cada build;
 # com a assinatura ad-hoc (-) o macOS pede de novo toda vez que o binário muda.
 ID=${VUPT_SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}
-codesign --force --sign "${ID:--}" "$APP"
+# Runtime protegido: sem ele, qualquer processo injetaria uma dylib (DYLD_INSERT_LIBRARIES)
+# e herdaria a permissão de Acessibilidade do Vupt.
+codesign --force --options runtime --sign "${ID:--}" "$APP"
 codesign --verify --strict "$APP"
 echo "ok: $APP ($(du -sh "$APP" | cut -f1)), assinatura: ${ID:-ad-hoc}"
 
