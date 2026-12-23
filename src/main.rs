@@ -1,8 +1,10 @@
 //! Vupt: histórico de clipboard + alternador de janelas. Ver SPEC.md.
-//! Marcos 1 a 3: barra de menus, permissão de Acessibilidade e event tap do ⌥ Tab.
+//! Marcos 1 a 5: barra de menus, Acessibilidade, event tap e histórico de clipboard.
 
+mod clipboard;
 mod hotkeys;
 mod permissions;
+mod store;
 
 use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{
@@ -23,6 +25,7 @@ fn main() {
         button.setTitle(ns_string!("V"));
     }
     let menu = NSMenu::new(mtm);
+    clipboard::init(mtm, &menu);
     // Sem alvo, a ação sobe até o NSApplication, que responde a terminate:.
     let quit = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(

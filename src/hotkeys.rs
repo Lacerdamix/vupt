@@ -1,4 +1,4 @@
-//! Atalhos globais por CGEventTap. Por ora só detecta e loga o ⌥ Tab (marco 3).
+//! Atalhos globais por CGEventTap: ⌘ ⇧ V abre o clipboard; o ⌥ Tab por ora só é logado.
 
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
@@ -16,11 +16,21 @@ const KEY_TAB: i64 = 48;
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(null_mut());
 static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 
+const MODIFIERS: CGEventFlags = CGEventFlags::MaskCommand
+    .union(CGEventFlags::MaskShift)
+    .union(CGEventFlags::MaskAlternate)
+    .union(CGEventFlags::MaskControl);
+
 /// ⌥ Tab ou ⌥ ⇧ Tab, sem ⌘ nem ⌃ (para não roubar outros atalhos).
 fn is_alt_tab(keycode: i64, flags: CGEventFlags) -> bool {
-    keycode == KEY_TAB
-        && flags.contains(CGEventFlags::MaskAlternate)
-        && !flags.intersects(CGEventFlags::MaskCommand | CGEventFlags::MaskControl)
+    let mods = flags.intersection(MODIFIERS).difference(CGEventFlags::MaskShift);
+    keycode == KEY_TAB && mods == CGEventFlags::MaskAlternate
+}
+
+/// ⌘ ⇧ V exato. ponytail: tecla física (keycode), igual em ANSI e ABNT; vem do config no marco 8.
+fn is_clipboard_hotkey(keycode: i64, flags: CGEventFlags) -> bool {
+    keycode == crate::clipboard::KEY_V
+        && flags.intersection(MODIFIERS) == CGEventFlags::MaskCommand | CGEventFlags::MaskShift
 }
 
 /// Cria o tap e liga no run loop principal. `false` se o macOS recusar
@@ -79,6 +89,10 @@ unsafe extern "C-unwind" fn callback(
             eprintln!("vupt: ⌥ {}Tab", if back { "⇧ " } else { "" });
             return null_mut(); // engole: o app em foco não recebe o Tab
         }
+        if is_clipboard_hotkey(keycode, flags) {
+            crate::clipboard::toggle();
+            return null_mut();
+        }
     }
     event.as_ptr()
 }
@@ -88,12 +102,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn so_alt_tab_dispara() {
+    fn so_os_atalhos_disparam() {
         let alt = CGEventFlags::MaskAlternate;
         assert!(is_alt_tab(KEY_TAB, alt));
         assert!(is_alt_tab(KEY_TAB, alt | CGEventFlags::MaskShift));
         assert!(!is_alt_tab(KEY_TAB, CGEventFlags::empty()));
         assert!(!is_alt_tab(KEY_TAB, alt | CGEventFlags::MaskCommand));
         assert!(!is_alt_tab(0, alt));
+
+        let cmd_shift = CGEventFlags::MaskCommand | CGEventFlags::MaskShift;
+        let v = crate::clipboard::KEY_V;
+        assert!(is_clipboard_hotkey(v, cmd_shift));
+        assert!(!is_clipboard_hotkey(v, CGEventFlags::MaskCommand)); // ⌘V normal passa
+        assert!(!is_clipboard_hotkey(v, cmd_shift | alt));
     }
 }
