@@ -220,3 +220,20 @@ Também dá para olhar pelo Monitor de Atividade, aba **Memória**, coluna **Mem
 ## 9. Prompt sugerido para começar (Claude Code / Codex)
 
 > Crie um projeto Rust chamado `vupt` seguindo `SPEC.md`. Comece só pelos marcos 1 a 3 (barra de menus, checagem de permissão de Acessibilidade e event tap logando `⌥ Tab`). Use `objc2` e `objc2-app-kit`, sem tokio, sem egui. Ao final, mostre o RSS do processo em repouso.
+
+---
+
+## 8. v0.2: janela principal ("canivete suíço")
+
+Pedido em 2026-12-23, a partir do mockup do manual da marca (`brand/Manual-de-marca-vupt.pdf`, pág. 6): o Vupt ganha uma janela própria, com barra lateral, além do ícone na barra de menus. Abrir o app pelo Finder ou por Apps mostra essa janela.
+
+| Seção | O que mostra | Estado |
+|---|---|---|
+| Overview | Cartões de entrada para as outras seções, com um número de resumo em cada | a fazer |
+| Windows | Lista de janelas abertas e ajustes do alternador | alternador pronto; tela a fazer |
+| Clipboard | Histórico com busca, fixar e apagar itens | histórico pronto; tela a fazer |
+| Storage | Caches, maiores arquivos, desinstalador com restos; sempre lista antes e manda para a Lixeira | a fazer |
+| Memory | Uso de memória e CPU, processos que mais consomem, encerrar processo | a fazer |
+| Settings | Atalhos, abrir no login, apps ignorados (edita o `config.toml`) | arquivo pronto; tela a fazer |
+
+Regras que continuam: nada apaga sozinho, nada sai para a rede, só a pasta do usuário. A janela só consome enquanto está aberta; fechada, o app volta a ser só o ícone na barra.
