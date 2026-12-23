@@ -2,6 +2,8 @@
 //! Só consome enquanto está aberta: o temporizador nasce ao abrir e morre ao fechar.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -14,8 +16,8 @@ use objc2_app_kit::{
     NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
-    ns_string, NSData, NSFileManager, NSFileSystemFreeSize, NSNotification, NSNumber, NSPoint,
-    NSProcessInfo, NSRect, NSSize, NSString, NSTimer,
+    ns_string, NSData, NSFileManager, NSFileSystemFreeSize, NSFileSystemSize, NSHomeDirectory,
+    NSNotification, NSNumber, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
 use crate::sys;
@@ -28,6 +30,12 @@ const PAD: f64 = 32.0;
 const BAR_W: f64 = PAGE_W - 2.0 * PAD;
 const ROWS: usize = 12;
 const MEMORY: usize = 4;
+const STORAGE: usize = 3;
+const ST_ROWS: usize = 10;
+/// Abaixo disto não vale a linha na lista.
+const MIN_CACHE: u64 = 10 << 20;
+const MIN_BIG: u64 = 100 << 20;
+const ST_MODES: [&str; 2] = ["Caches", "Maiores arquivos"];
 
 // Cores do kit (brand/tokens).
 const CARBON: u32 = 0x111113;
@@ -50,7 +58,7 @@ const NOTES: [&str; 6] = [
     "",
     "⌥Tab alterna entre as janelas abertas.\n←/→ navega · M minimiza · W fecha a janela · Q encerra o app.\n\nEm construção: lista de janelas e ajustes do alternador.",
     "⌘⇧V abre o histórico com busca.\n\nEm construção: histórico nesta janela, fixar e apagar itens.",
-    "Em construção: caches, maiores arquivos e desinstalador.\nNada será apagado sem você ver a lista antes; tudo vai para a Lixeira.",
+    "",
     "",
     "Os ajustes ficam em ~/.config/vupt/config.toml.\n\nEm construção: editar atalhos, abrir no login e apps ignorados por aqui.",
 ];
@@ -78,6 +86,22 @@ struct Ivars {
     timer: RefCell<Option<Retained<NSTimer>>>,
     current: Cell<usize>,
     total_mem: u64,
+    st_head: Retained<NSTextField>,
+    st_bar: Retained<NSBox>,
+    st_tabs: Vec<Retained<NSTextField>>,
+    /// Marca, nome e tamanho de cada linha.
+    st_rows: Vec<(Retained<NSBox>, Retained<NSTextField>, Retained<NSTextField>)>,
+    /// Linhas marcadas para a Lixeira.
+    checked: RefCell<[bool; ST_ROWS]>,
+    st_foot: Retained<NSTextField>,
+    /// Botão "Mover para a Lixeira": fundo e texto, que mudam quando há algo marcado.
+    st_trash: (Retained<NSBox>, Retained<NSTextField>),
+    /// Resultado da última análise: caches e maiores arquivos.
+    scan: RefCell<[Vec<sys::Item>; 2]>,
+    scanned: Cell<bool>,
+    mode: Cell<usize>,
+    /// Existe enquanto a análise roda em outra thread.
+    rx: RefCell<Option<Receiver<[Vec<sys::Item>; 2]>>>,
 }
 
 define_class!(
@@ -117,6 +141,78 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: Option<&AnyObject>) {
             self.refresh();
+            self.poll_scan();
+        }
+
+        #[unsafe(method(storageMode:))]
+        fn storage_mode(&self, sender: &NSButton) {
+            self.ivars().mode.set(sender.tag() as usize);
+            self.render_storage(None);
+        }
+
+        #[unsafe(method(scan:))]
+        fn scan(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            if ivars.rx.borrow().is_some() {
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            let home = home();
+            // Varrer a pasta pessoal leva de segundos a minutos; fora da thread principal.
+            std::thread::spawn(move || {
+                let _ = tx.send([
+                    sys::caches(&home, MIN_CACHE, ST_ROWS),
+                    sys::big_files(&home, MIN_BIG, ST_ROWS),
+                ]);
+            });
+            ivars.rx.replace(Some(rx));
+            self.render_storage(None);
+        }
+
+        #[unsafe(method(toggle:))]
+        fn toggle(&self, sender: &NSButton) {
+            self.toggle_row(sender.tag() as usize);
+        }
+
+        /// Só o que está marcado, e só para a Lixeira: dá para recuperar.
+        #[unsafe(method(trash:))]
+        fn trash(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            let home = home();
+            let manager = NSFileManager::defaultManager();
+            let (mut moved, mut bytes, mut failed) = (0, 0u64, 0);
+            let checked = *ivars.checked.borrow();
+            if !checked.contains(&true) {
+                return;
+            }
+            {
+                let mut scan = ivars.scan.borrow_mut();
+                let items = &mut scan[ivars.mode.get()];
+                let mut keep = Vec::new();
+                for (i, item) in items.drain(..).enumerate() {
+                    if !checked.get(i).is_some_and(|on| *on) {
+                        keep.push(item);
+                        continue;
+                    }
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&item.path.to_string_lossy()));
+                    if sys::can_trash(&item.path, &home)
+                        && manager.trashItemAtURL_resultingItemURL_error(&url, None).is_ok()
+                    {
+                        moved += 1;
+                        bytes += item.size;
+                    } else {
+                        failed += 1;
+                        keep.push(item);
+                    }
+                }
+                *items = keep;
+            }
+            let mut message = format!("Movido para a Lixeira: {moved} ({}).", sys::human(bytes));
+            if failed > 0 {
+                message += &format!(" {failed} não puderam ser movidos.");
+            }
+            self.render_storage(Some(&message));
+            self.refresh();
         }
 
         #[unsafe(method(showWindow:))]
@@ -146,6 +242,100 @@ impl Controller {
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
         ivars.window.makeKeyAndOrderFront(None);
+    }
+
+    fn toggle_row(&self, row: usize) {
+        let ivars = self.ivars();
+        if row < ivars.scan.borrow()[ivars.mode.get()].len().min(ST_ROWS) {
+            let on = !ivars.checked.borrow()[row];
+            ivars.checked.borrow_mut()[row] = on;
+            ivars.st_rows[row].0.setFillColor(&color(if on { VOLT } else { GRAPHITE }, 1.0));
+        }
+        self.update_foot(None);
+    }
+
+    /// O temporizador de 2 s da janela busca o resultado da análise.
+    fn poll_scan(&self) {
+        let ivars = self.ivars();
+        let result = match ivars.rx.borrow().as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(scan) => {
+                ivars.scan.replace(scan);
+                ivars.scanned.set(true);
+            }
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {}
+        }
+        ivars.rx.take();
+        self.render_storage(None);
+    }
+
+    /// Preenche as linhas com a lista do modo atual, tudo desmarcado.
+    fn render_storage(&self, message: Option<&str>) {
+        let ivars = self.ivars();
+        let mode = ivars.mode.get();
+        for (i, tab) in ivars.st_tabs.iter().enumerate() {
+            tab.setTextColor(Some(&color(if i == mode { VOLT } else { MUTED }, 1.0)));
+        }
+        let home = home();
+        let scan = ivars.scan.borrow();
+        ivars.checked.replace([false; ST_ROWS]);
+        for (i, (mark, name_label, size)) in ivars.st_rows.iter().enumerate() {
+            let item = scan[mode].get(i);
+            mark.setHidden(item.is_none());
+            mark.setFillColor(&color(GRAPHITE, 1.0));
+            let (title, bytes) = match item {
+                Some(item) => {
+                    let name = item.path.file_name().unwrap_or_default().to_string_lossy();
+                    let folder = item.path.parent().and_then(|p| p.strip_prefix(&home).ok());
+                    let title = match folder {
+                        Some(folder) if mode == 1 => format!("{name}  —  ~/{}", folder.display()),
+                        _ => name.to_string(),
+                    };
+                    (title, sys::human(item.size))
+                }
+                None => Default::default(),
+            };
+            name_label.setStringValue(&NSString::from_str(&title));
+            size.setStringValue(&NSString::from_str(&bytes));
+        }
+        drop(scan);
+        self.update_foot(message);
+    }
+
+    fn update_foot(&self, message: Option<&str>) {
+        let ivars = self.ivars();
+        let scan = ivars.scan.borrow();
+        let items = &scan[ivars.mode.get()];
+        let checked: Vec<u64> = ivars
+            .checked
+            .borrow()
+            .iter()
+            .zip(items)
+            .filter(|(on, _)| **on)
+            .map(|(_, item)| item.size)
+            .collect();
+        let text = if !checked.is_empty() {
+            let noun = if checked.len() == 1 { "item" } else { "itens" };
+            format!("Selecionado: {} em {} {noun}", sys::human(checked.iter().sum()), checked.len())
+        } else if let Some(message) = message {
+            message.to_string()
+        } else if ivars.rx.borrow().is_some() {
+            "Analisando… pode levar um minuto.".to_string()
+        } else if !ivars.scanned.get() {
+            "Clique em Analisar. Nada é apagado: você marca e o Vupt manda para a Lixeira.".to_string()
+        } else if items.is_empty() {
+            "Nada grande o bastante por aqui.".to_string()
+        } else {
+            "Marque o que quer mover para a Lixeira.".to_string()
+        };
+        ivars.st_foot.setStringValue(&NSString::from_str(&text));
+        let on = !checked.is_empty();
+        ivars.st_trash.0.setFillColor(&color(if on { VOLT } else { GRAPHITE }, 1.0));
+        ivars.st_trash.1.setTextColor(Some(&color(if on { CARBON } else { MUTED }, 1.0)));
     }
 
     fn select(&self, index: usize) {
@@ -189,11 +379,22 @@ impl Controller {
             let texts = [
                 format!("{apps} apps abertos"),
                 format!("{} itens no histórico", crate::clipboard::count()),
-                free_disk().map_or("—".to_string(), |b| format!("{} livres", sys::human(b))),
+                disk().map_or("—".to_string(), |(free, _)| format!("{} livres", sys::human(free))),
                 head.clone(),
             ];
             for (label, text) in ivars.cards.iter().zip(texts) {
                 label.setStringValue(&NSString::from_str(&text));
+            }
+        }
+        if current == STORAGE {
+            if let Some((free, total)) = disk() {
+                let frac = (1.0 - free as f64 / total.max(1) as f64).clamp(0.0, 1.0);
+                ivars.st_bar.setFrameSize(NSSize::new(BAR_W * frac, 10.0));
+                ivars.st_head.setStringValue(&NSString::from_str(&format!(
+                    "{} livres de {}",
+                    sys::human(free),
+                    sys::human(total)
+                )));
             }
         }
         if current == MEMORY {
@@ -223,10 +424,16 @@ impl Controller {
     }
 }
 
-fn free_disk() -> Option<u64> {
+/// (livre, total) do disco de sistema.
+/// ponytail: não soma o espaço "removível" que o Finder conta como disponível.
+fn disk() -> Option<(u64, u64)> {
     let attrs = NSFileManager::defaultManager().attributesOfFileSystemForPath_error(ns_string!("/")).ok()?;
-    let free = attrs.objectForKey(unsafe { NSFileSystemFreeSize })?;
-    Some(free.downcast::<NSNumber>().ok()?.unsignedLongLongValue())
+    let bytes = |key: &NSString| Some(attrs.objectForKey(key)?.downcast::<NSNumber>().ok()?.unsignedLongLongValue());
+    Some((bytes(unsafe { NSFileSystemFreeSize })?, bytes(unsafe { NSFileSystemSize })?))
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(NSHomeDirectory().to_string())
 }
 
 fn color(hex: u32, alpha: f64) -> Retained<NSColor> {
@@ -274,6 +481,16 @@ fn icon(mtm: MainThreadMarker, svg: &[u8], hex: u32, frame: NSRect) -> Retained<
     view
 }
 
+/// Botão da marca: fundo arredondado com o texto no meio. O clique vem de um `click` por cima.
+fn pill(mtm: MainThreadMarker, frame: NSRect, text: &str, fill: u32, ink: u32) -> (Retained<NSBox>, Retained<NSTextField>) {
+    let (w, h) = (frame.size.width, frame.size.height);
+    let cell = boxed(mtm, frame, &color(fill, 1.0), 8.0);
+    let title = label(mtm, text, 13.0, true, ink, rect(h, 0.0, (h - 17.0) / 2.0, w, 17.0));
+    title.setAlignment(NSTextAlignment::Center);
+    cell.addSubview(&title);
+    (cell, title)
+}
+
 /// Botão invisível por cima de uma área clicável; o título fica para o VoiceOver.
 fn click(mtm: MainThreadMarker, frame: NSRect, title: &str, section: usize) -> Retained<NSButton> {
     let button = NSButton::initWithFrame(mtm.alloc(), frame);
@@ -306,7 +523,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
     window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     window.center();
     let content = window.contentView().expect("janela sem contentView");
-    let mut buttons = Vec::new();
+    let mut actions = Vec::new();
 
     // Barra lateral.
     content.addSubview(&icon(
@@ -326,7 +543,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
         content.addSubview(&cell);
         let button = click(mtm, frame, name, i);
         content.addSubview(&button);
-        buttons.push(button);
+        actions.push((button, sel!(navigate:)));
         nav.push(NavItem { cell, label: text, icon: image });
     }
 
@@ -337,6 +554,13 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
     let mem_head = label(mtm, "", 15.0, false, CLOUD, rect(H, PAD, 96.0, BAR_W, 20.0));
     let mem_stats = label(mtm, "", 12.0, false, MUTED, rect(H, PAD, 146.0, BAR_W, 16.0));
     let bar = boxed(mtm, rect(H, PAD, 126.0, 0.0, 10.0), &color(VOLT, 1.0), 5.0);
+    let st_head = label(mtm, "", 15.0, false, CLOUD, rect(H, PAD, 96.0, BAR_W, 20.0));
+    let st_bar = boxed(mtm, rect(H, PAD, 126.0, 0.0, 10.0), &color(VOLT, 1.0), 5.0);
+    let st_foot = label(mtm, "", 12.0, false, MUTED, rect(H, PAD, 506.0, BAR_W - 200.0, 16.0));
+    let trash_frame = rect(H, PAD + BAR_W - 180.0, 498.0, 180.0, 30.0);
+    let st_trash = pill(mtm, trash_frame, "Mover para a Lixeira", GRAPHITE, MUTED);
+    let mut st_tabs = Vec::new();
+    let mut st_rows = Vec::new();
     for (i, (name, _)) in SECTIONS.iter().enumerate() {
         let page = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(SIDE, 0.0), NSSize::new(PAGE_W, H)));
         if i == 0 {
@@ -368,10 +592,49 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
                 page.addSubview(&card);
                 let button = click(mtm, frame, SECTIONS[section].0, section);
                 page.addSubview(&button);
-                buttons.push(button);
+                actions.push((button, sel!(navigate:)));
             }
         } else {
             page.addSubview(&label(mtm, name, 24.0, true, CLOUD, rect(H, PAD, 52.0, BAR_W, 32.0)));
+        }
+        if i == STORAGE {
+            page.addSubview(&st_head);
+            page.addSubview(&boxed(mtm, rect(H, PAD, 126.0, BAR_W, 10.0), &color(GRAPHITE, 1.0), 5.0));
+            page.addSubview(&st_bar);
+            for (m, text) in ST_MODES.iter().enumerate() {
+                let frame = rect(H, PAD + m as f64 * 80.0, 162.0, 70.0 + m as f64 * 70.0, 18.0);
+                let tab = label(mtm, text, 13.0, true, MUTED, frame);
+                page.addSubview(&tab);
+                st_tabs.push(tab);
+                let button = click(mtm, frame, text, m);
+                page.addSubview(&button);
+                actions.push((button, sel!(storageMode:)));
+            }
+            let scan_frame = rect(H, PAD + BAR_W - 100.0, 156.0, 100.0, 30.0);
+            page.addSubview(&pill(mtm, scan_frame, "Analisar", VOLT, CARBON).0);
+            let button = click(mtm, scan_frame, "Analisar", 0);
+            page.addSubview(&button);
+            actions.push((button, sel!(scan:)));
+            for r in 0..ST_ROWS {
+                let y = 204.0 + r as f64 * 28.0;
+                let mark = boxed(mtm, rect(H, PAD, y + 2.0, 16.0, 16.0), &color(GRAPHITE, 1.0), 4.0);
+                let name = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD + 28.0, y + 1.0, BAR_W - 140.0, 18.0));
+                name.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                let size = label(mtm, "", 13.0, false, MUTED, rect(H, PAD + BAR_W - 100.0, y + 1.0, 100.0, 18.0));
+                size.setAlignment(NSTextAlignment::Right);
+                for view in [&*mark as &NSView, &name, &size] {
+                    page.addSubview(view);
+                }
+                let button = click(mtm, rect(H, PAD, y, BAR_W, 22.0), "Marcar linha", r);
+                page.addSubview(&button);
+                actions.push((button, sel!(toggle:)));
+                st_rows.push((mark, name, size));
+            }
+            page.addSubview(&st_foot);
+            page.addSubview(&st_trash.0);
+            let button = click(mtm, trash_frame, "Mover para a Lixeira", 0);
+            page.addSubview(&button);
+            actions.push((button, sel!(trash:)));
         }
         if i == MEMORY {
             page.addSubview(&mem_head);
@@ -417,16 +680,28 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
         timer: RefCell::new(None),
         current: Cell::new(0),
         total_mem: NSProcessInfo::processInfo().physicalMemory(),
+        st_head,
+        st_bar,
+        st_tabs,
+        st_rows,
+        checked: RefCell::new([false; ST_ROWS]),
+        st_foot,
+        st_trash,
+        scan: RefCell::new([Vec::new(), Vec::new()]),
+        scanned: Cell::new(false),
+        mode: Cell::new(0),
+        rx: RefCell::new(None),
     });
     let controller: Retained<Controller> = unsafe { msg_send![super(this), init] };
-    for button in &buttons {
+    for (button, action) in &actions {
         unsafe {
             button.setTarget(Some(&controller));
-            button.setAction(Some(sel!(navigate:)));
+            button.setAction(Some(*action));
         }
     }
     controller.ivars().window.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    controller.render_storage(None);
     controller.select(0);
 
     let open = unsafe {
@@ -454,6 +729,11 @@ pub fn snapshot(dir: &str) {
     CONTROLLER.with(|c| {
         let Some(c) = c.get() else { return };
         let Some(view) = c.ivars().window.contentView() else { return };
+        // Só os caches (sem varrer Documentos etc.), com uma linha marcada para ver o rodapé.
+        c.ivars().scan.replace([sys::caches(&home(), MIN_CACHE, ST_ROWS), Vec::new()]);
+        c.ivars().scanned.set(true);
+        c.render_storage(None);
+        c.toggle_row(0);
         for index in 0..SECTIONS.len() {
             c.select(index);
             let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(view.bounds()) else { continue };

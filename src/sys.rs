@@ -2,6 +2,9 @@
 //! ponytail: usa `vm_stat` e `ps` do sistema em vez de declarar as chamadas Mach à mão;
 //! trocar por host_statistics64/proc_pidinfo se os ~15 ms por leitura incomodarem.
 
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// Bytes.
@@ -68,6 +71,75 @@ pub fn top_processes(max: usize) -> Vec<Proc> {
         .unwrap_or_default()
 }
 
+/// Um item que pode ir para a Lixeira: pasta de cache ou arquivo grande.
+#[derive(Debug)]
+pub struct Item {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// Espaço ocupado em disco (blocos), sem seguir links.
+/// ponytail: arquivos com hard link contam mais de uma vez.
+fn disk_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if meta.is_dir() {
+        fs::read_dir(path).map_or(0, |dir| dir.flatten().map(|e| disk_size(&e.path())).sum())
+    } else {
+        meta.blocks() * 512
+    }
+}
+
+fn top(mut items: Vec<Item>, max: usize) -> Vec<Item> {
+    items.sort_by(|a, b| b.size.cmp(&a.size));
+    items.truncate(max);
+    items
+}
+
+/// As maiores pastas de `~/Library/Caches` com pelo menos `min` bytes.
+pub fn caches(home: &Path, min: u64, max: usize) -> Vec<Item> {
+    let items = fs::read_dir(home.join("Library/Caches"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| Item { size: disk_size(&e.path()), path: e.path() })
+        .filter(|item| item.size >= min)
+        .collect();
+    top(items, max)
+}
+
+fn collect_big(path: &Path, min: u64, out: &mut Vec<Item>) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            collect_big(&entry.path(), min, out);
+        }
+    } else if meta.is_file() && meta.blocks() * 512 >= min {
+        out.push(Item { path: path.to_path_buf(), size: meta.blocks() * 512 });
+    }
+}
+
+/// Os maiores arquivos da pasta pessoal com pelo menos `min` bytes.
+/// Fica fora `~/Library` (dados de apps: apagar ali quebra coisas) e a própria Lixeira.
+/// ponytail: lista arquivos de dentro de pacotes (.app, bibliotecas de fotos) um a um.
+pub fn big_files(home: &Path, min: u64, max: usize) -> Vec<Item> {
+    let mut items = Vec::new();
+    for entry in fs::read_dir(home).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name != "Library" && name != ".Trash" {
+            collect_big(&entry.path(), min, &mut items);
+        }
+    }
+    top(items, max)
+}
+
+/// Última conferência antes de mandar algo para a Lixeira: só o que está dentro da pasta pessoal.
+pub fn can_trash(path: &Path, home: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(home)
+        && !path.components().any(|c| c == Component::ParentDir)
+        && ![home.to_path_buf(), home.join("Library"), home.join("Library/Caches")].contains(&path.to_path_buf())
+}
+
 /// "1,8 GB", "329 MB".
 pub fn human(bytes: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -112,5 +184,36 @@ mod tests {
     fn formata_tamanho() {
         assert_eq!(human(1932735283), "1,8 GB");
         assert_eq!(human(329 * 1024 * 1024), "329 MB");
+    }
+
+    #[test]
+    fn varre_caches_e_arquivos_grandes() {
+        let home = std::env::temp_dir().join(format!("vupt-teste-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("Library/Caches/grande")).unwrap();
+        fs::create_dir_all(home.join("Library/Caches/pequeno")).unwrap();
+        fs::create_dir_all(home.join("Documentos/sub")).unwrap();
+        fs::write(home.join("Library/Caches/grande/a"), vec![1u8; 300_000]).unwrap();
+        fs::write(home.join("Library/Caches/pequeno/a"), vec![1u8; 10]).unwrap();
+        fs::write(home.join("Documentos/sub/filme"), vec![1u8; 500_000]).unwrap();
+        fs::write(home.join("Documentos/nota"), vec![1u8; 10]).unwrap();
+
+        let found = caches(&home, 100_000, 10);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("Library/Caches/grande") && found[0].size >= 300_000);
+
+        // O arquivo de 300 KB dentro de Library não entra nos maiores arquivos.
+        let found = big_files(&home, 100_000, 10);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("Documentos/sub/filme"));
+        assert_eq!(big_files(&home, 1, 1).len(), 1);
+
+        assert!(can_trash(&home.join("Library/Caches/grande"), &home));
+        assert!(!can_trash(&home, &home));
+        assert!(!can_trash(&home.join("Library/Caches"), &home));
+        assert!(!can_trash(&home.join("Documentos/../../fora"), &home));
+        assert!(!can_trash(Path::new("/etc/hosts"), &home));
+        assert!(!can_trash(Path::new("Documentos/nota"), &home));
+        fs::remove_dir_all(&home).unwrap();
     }
 }

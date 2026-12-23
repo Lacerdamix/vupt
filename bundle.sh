@@ -32,6 +32,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSDesktopFolderUsageDescription</key><string>O Vupt lista os maiores arquivos desta pasta quando você clica em Analisar.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>O Vupt lista os maiores arquivos desta pasta quando você clica em Analisar.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>O Vupt lista os maiores arquivos desta pasta quando você clica em Analisar.</string>
 </dict></plist>
 PLIST
 
