@@ -2,6 +2,7 @@
 //! Barra de menus, Acessibilidade, event tap, histórico de clipboard e alternador de janelas.
 
 mod clipboard;
+mod config;
 mod hotkeys;
 mod permissions;
 mod store;
@@ -26,7 +27,10 @@ fn main() {
         button.setTitle(ns_string!("V"));
     }
     let menu = NSMenu::new(mtm);
-    clipboard::init(mtm, &menu);
+    if config::get().clipboard_enabled {
+        clipboard::init(mtm, &menu);
+    }
+    config::sync_login_item();
     // Sem alvo, a ação sobe até o NSApplication, que responde a terminate:.
     let quit = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(

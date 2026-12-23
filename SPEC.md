@@ -48,8 +48,8 @@ Um único processo em Rust, sem Electron, sem webview e sem runtime pesado, que 
 
 **Geral**
 - [ ] Ícone na barra de menus com: Preferências, Pausar clipboard, Limpar histórico, Sair
-- [ ] Abrir no login (`SMAppService`)
-- [ ] Configuração em arquivo TOML (`~/.config/vupt/config.toml`)
+- [x] Abrir no login (LaunchAgent por ora; `SMAppService` quando houver o .app)
+- [x] Configuração em arquivo TOML (`~/.config/vupt/config.toml`)
 
 ### v0.2 — Faxina (o que valia a pena no CCleaner)
 - [ ] **Faxina de caches:** mostra quanto ocupam `~/Library/Caches`, logs, Lixeira e caches de dev (Xcode DerivedData, `cargo`, `npm`, Homebrew) e remove o que for marcado
@@ -90,7 +90,7 @@ Regras da faxina:
 | Acessibilidade | `objc2-application-services` (ou `accessibility-sys`) | `AXUIElement` para listar e focar janelas |
 | Atalhos globais | `CGEventTap` (via `objc2-core-graphics` ou `core-graphics`) | necessário para "segurar ⌥ e soltar", e para engolir o `⌘ Tab` do sistema |
 | Armazenamento | `rusqlite` (bundled) **ou** arquivo append-only + `serde` | SQLite facilita busca e limite; arquivo é mais leve |
-| Config | `serde` + `toml` | |
+| Config | leitor próprio em `config.rs` | sem `serde` + `toml`: o arquivo só tem `chave = valor` |
 | Logs | `tracing` + `tracing-subscriber` (desligado no release) | |
 | Empacotamento | `cargo-bundle` (ou script próprio) + `codesign` | gerar o `.app` |
 
@@ -170,7 +170,7 @@ show_window_titles = true
 thumbnails = false          # futuro
 
 [general]
-launch_at_login = true
+launch_at_login = false     # vira true quando o .app estiver em /Applications
 ```
 
 ---

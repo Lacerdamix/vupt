@@ -23,17 +23,9 @@ use objc2_foundation::{
     ns_string, NSIndexSet, NSInteger, NSNotification, NSPoint, NSRect, NSSize, NSString,
 };
 
+use crate::config;
 use crate::store::Store;
 
-// ponytail: valores fixos; vêm do config.toml no marco 8.
-const MAX_ITEMS: usize = 200;
-const POLL_SECS: f64 = 0.4;
-const IGNORE_APPS: &[&str] = &[
-    "com.lastpass.LastPass",
-    "com.apple.keychainaccess",
-    "com.1password.1password",
-    "com.bitwarden.desktop",
-];
 /// Marcas que gerenciadores de senha põem no que não deve ser guardado (nspasteboard.org).
 const SECRET_TYPES: &[&str] = &["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"];
 
@@ -216,7 +208,7 @@ impl Controller {
         };
     }
 
-    /// Roda a cada POLL_SECS. Só lê o conteúdo quando o contador muda.
+    /// Roda a cada `poll_ms`. Só lê o conteúdo quando o contador muda.
     fn tick(&self) {
         let ivars = self.ivars();
         // Vale o app em foco agora ou no tick anterior: quem copia no gerenciador de senhas
@@ -235,7 +227,7 @@ impl Controller {
         // Lê o texto antes de checar as marcas: se o conteúdo mudar no meio, o contador
         // muda e descartamos, em vez de gravar um texto conferido contra as marcas de outro.
         let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) else { return };
-        let secret = pasteboard.types().is_none_or(|types| {
+        let secret = config::get().ignore_concealed && pasteboard.types().is_none_or(|types| {
             types.iter().any(|t| SECRET_TYPES.contains(&t.to_string().as_str()))
         });
         let from_ignored = pasteboard
@@ -251,7 +243,7 @@ impl Controller {
 }
 
 fn is_ignored(bundle_id: &str) -> bool {
-    IGNORE_APPS.contains(&bundle_id)
+    config::get().ignore_apps.iter().any(|app| app == bundle_id)
 }
 
 /// Uma linha para a lista: sem quebras e sem o texto inteiro.
@@ -278,6 +270,7 @@ fn menu_item(mtm: MainThreadMarker, title: &NSString, action: Sel, target: &Cont
 
 /// Monta o painel uma vez (fica escondido), liga o watcher e põe os itens no menu.
 pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
+    let poll_secs = config::get().poll_secs;
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::NonactivatingPanel
@@ -327,7 +320,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
         panel,
         search,
         table,
-        store: RefCell::new(Store::load(history_path(), MAX_ITEMS)),
+        store: RefCell::new(Store::load(history_path(), config::get().max_items)),
         shown: RefCell::new(Vec::new()),
         change_count: Cell::new(NSPasteboard::generalPasteboard().changeCount()),
         paused: Cell::new(false),
@@ -351,8 +344,8 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
     let timer = unsafe {
         CFRunLoopTimer::new(
             None,
-            CFAbsoluteTimeGetCurrent() + POLL_SECS,
-            POLL_SECS,
+            CFAbsoluteTimeGetCurrent() + poll_secs,
+            poll_secs,
             0,
             0,
             Some(poll),
@@ -360,7 +353,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
         )
     }
     .expect("CFRunLoopTimerCreate");
-    unsafe { timer.set_tolerance(POLL_SECS / 4.0) }; // deixa o sistema agrupar os despertares
+    unsafe { timer.set_tolerance(poll_secs / 4.0) }; // deixa o sistema agrupar os despertares
     CFRunLoop::main()
         .expect("run loop principal")
         .add_timer(Some(&timer), unsafe { kCFRunLoopCommonModes });

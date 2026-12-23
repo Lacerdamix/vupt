@@ -14,7 +14,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
-    CGEventFlags, CGEventSource, CGEventSourceStateID, CGWindowListCopyWindowInfo,
+    CGEventSource, CGEventSourceStateID, CGWindowListCopyWindowInfo,
     CGWindowListOption,
 };
 use objc2_foundation::{
@@ -122,6 +122,7 @@ fn wrap(selected: usize, delta: isize, len: usize) -> usize {
 /// Monta a lista na hora do atalho; nada fica vivo entre um uso e outro.
 fn list_windows() -> Vec<Win> {
     let z = z_order();
+    let cfg = crate::config::get();
     let me = std::process::id() as i32;
     let mut wins: Vec<(usize, Win)> = Vec::new();
     for app in NSWorkspace::sharedWorkspace().runningApplications() {
@@ -151,7 +152,10 @@ fn list_windows() -> Vec<Win> {
             unsafe { _AXUIElementGetWindow(&ax, &mut id) };
             let title = ax_string(&ax, ns_string!("AXTitle"));
             let minimized = ax_bool(&ax, ns_string!("AXMinimized"));
-            let label = match (title.is_empty(), minimized) {
+            if minimized && !cfg.include_minimized {
+                continue;
+            }
+            let label = match (title.is_empty() || !cfg.show_window_titles, minimized) {
                 (true, _) => name.clone(),
                 (false, true) => format!("– {title}"),
                 (false, false) => title,
@@ -288,15 +292,15 @@ pub fn step(delta: isize) {
         state.selected = wrap(state.selected, delta, state.wins.len());
         state.highlight();
         // Se a listagem demorou (app travado), o ⌥ pode ter sido solto sem o tap ver.
-        if !alt_held() {
+        if !mods_held() {
             state.finish();
         }
     });
 }
 
-fn alt_held() -> bool {
+fn mods_held() -> bool {
     CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState)
-        .contains(CGEventFlags::MaskAlternate)
+        .contains(crate::config::get().switcher_hotkey.mods)
 }
 
 /// Soltou o ⌥: fecha o painel e foca a janela selecionada.
@@ -310,7 +314,7 @@ pub fn commit() {
 
 /// O tap ficou desligado um tempo: confirma se o ⌥ foi solto nesse intervalo.
 pub fn resync() {
-    if is_open() && !alt_held() {
+    if is_open() && !mods_held() {
         commit();
     }
 }
