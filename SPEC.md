@@ -187,7 +187,7 @@ launch_at_login = false     # vira true quando o .app estiver em /Applications
 8. **Config TOML + abrir no login.**
 9. **Empacotar:** `.app`, assinatura ad-hoc (`codesign -s -`) e teste num usuário limpo.
 10. **Medição final** com os critérios da seção 1.
-11. **Aposentar os antigos:** com clipboard (marco 5) e alternador (marco 7) funcionando, tirar Clipy e AltTab dos itens de login e mandar os dois para a Lixeira, junto com os restos em `~/Library`.
+11. **Aposentar os antigos (feito em 2026-12-23):** com clipboard (marco 5) e alternador (marco 7) funcionando, tirar Clipy e AltTab dos itens de login e mandar os dois para a Lixeira, junto com os restos em `~/Library`.
 
 ---
 
