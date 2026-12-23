@@ -133,11 +133,21 @@ pub fn big_files(home: &Path, min: u64, max: usize) -> Vec<Item> {
 }
 
 /// Última conferência antes de mandar algo para a Lixeira: só o que está dentro da pasta pessoal.
+/// A pasta do item não pode passar por link simbólico: se alguém trocou uma pasta por um link
+/// depois da análise, o caminho real cairia fora daqui. O último componente pode ser link
+/// (a Lixeira leva o link, não o destino).
+/// ponytail: não compara o inode com o da análise; o item é sempre o que o nome aponta agora.
 pub fn can_trash(path: &Path, home: &Path) -> bool {
-    path.is_absolute()
+    let lexical = path.is_absolute()
         && path.starts_with(home)
         && !path.components().any(|c| c == Component::ParentDir)
-        && ![home.to_path_buf(), home.join("Library"), home.join("Library/Caches")].contains(&path.to_path_buf())
+        && ![home.to_path_buf(), home.join("Library"), home.join("Library/Caches")].contains(&path.to_path_buf());
+    let real_parent = || {
+        let parent = path.parent()?;
+        let expected = fs::canonicalize(home).ok()?.join(parent.strip_prefix(home).ok()?);
+        Some(fs::canonicalize(parent).ok()? == expected)
+    };
+    lexical && real_parent() == Some(true)
 }
 
 /// "1,8 GB", "329 MB".
@@ -214,6 +224,14 @@ mod tests {
         assert!(!can_trash(&home.join("Documentos/../../fora"), &home));
         assert!(!can_trash(Path::new("/etc/hosts"), &home));
         assert!(!can_trash(Path::new("Documentos/nota"), &home));
+        // Pasta trocada por link para fora da pasta pessoal: recusa.
+        let outside = std::env::temp_dir().join(format!("vupt-fora-{}", std::process::id()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("alvo"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("atalho")).unwrap();
+        assert!(!can_trash(&home.join("atalho/alvo"), &home));
+        assert!(can_trash(&home.join("atalho"), &home));
+        fs::remove_dir_all(&outside).unwrap();
         fs::remove_dir_all(&home).unwrap();
     }
 }
