@@ -1,8 +1,8 @@
-//! Atalhos globais por CGEventTap: ⌘ ⇧ V abre o clipboard; o ⌥ Tab por ora só é logado.
+//! Atalhos globais por CGEventTap: ⌘ ⇧ V abre o clipboard; ⌥ Tab abre o alternador.
 
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRetained, CFRunLoop};
 use objc2_core_graphics::{
@@ -10,11 +10,12 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
+use crate::switcher;
+
 const KEY_TAB: i64 = 48;
 
 /// O tap vive até o processo acabar; o callback precisa dele para religar.
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(null_mut());
-static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 
 const MODIFIERS: CGEventFlags = CGEventFlags::MaskCommand
     .union(CGEventFlags::MaskShift)
@@ -70,24 +71,26 @@ unsafe extern "C-unwind" fn callback(
         if let Some(tap) = TAP.load(Ordering::Relaxed).as_ref() {
             CGEvent::tap_enable(tap, true);
             eprintln!("vupt: event tap religado");
+            switcher::resync();
         }
         return event.as_ptr();
     }
 
     let flags = CGEvent::flags(Some(event.as_ref()));
     if ty == CGEventType::FlagsChanged {
-        let alt = flags.contains(CGEventFlags::MaskAlternate);
-        if ALT_DOWN.swap(alt, Ordering::Relaxed) != alt {
-            // ponytail: eprintln; trocar por tracing quando os logs precisarem de níveis
-            eprintln!("vupt: ⌥ {}", if alt { "pressionado" } else { "solto" });
+        if !flags.contains(CGEventFlags::MaskAlternate) && switcher::is_open() {
+            switcher::commit(); // soltou o ⌥
         }
     } else if ty == CGEventType::KeyDown {
         let keycode =
             CGEvent::integer_value_field(Some(event.as_ref()), CGEventField::KeyboardEventKeycode);
         if is_alt_tab(keycode, flags) {
-            let back = flags.contains(CGEventFlags::MaskShift);
-            eprintln!("vupt: ⌥ {}Tab", if back { "⇧ " } else { "" });
+            switcher::step(if flags.contains(CGEventFlags::MaskShift) { -1 } else { 1 });
             return null_mut(); // engole: o app em foco não recebe o Tab
+        }
+        if switcher::is_open() {
+            switcher::key(keycode);
+            return null_mut(); // com o painel aberto nenhuma tecla vaza para o app
         }
         if is_clipboard_hotkey(keycode, flags) {
             crate::clipboard::toggle();

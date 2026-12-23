@@ -1,10 +1,11 @@
 //! Vupt: histórico de clipboard + alternador de janelas. Ver SPEC.md.
-//! Marcos 1 a 5: barra de menus, Acessibilidade, event tap e histórico de clipboard.
+//! Barra de menus, Acessibilidade, event tap, histórico de clipboard e alternador de janelas.
 
 mod clipboard;
 mod hotkeys;
 mod permissions;
 mod store;
+mod switcher;
 
 use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{
