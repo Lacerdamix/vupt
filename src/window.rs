@@ -311,13 +311,26 @@ impl Controller {
             .and_then(|bundle| bundle.bundleIdentifier())
             .map(|id| id.to_string())
             .unwrap_or_default();
+        // O identificador é só o que o app declara. Se for da Apple ou se outro app
+        // (instalado ou aberto) declara o mesmo, não procura restos por ele.
+        // ponytail: não valida a assinatura do app (SecStaticCode); fazer se isso virar produto.
+        let id = if id.starts_with("com.apple.") || id_is_shared(&id, &path) { String::new() } else { id };
         let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
         let mut items = sys::leftovers(&home(), &id, &name);
         items.insert(0, sys::Item { path, size });
         ivars.scan.borrow_mut()[DETAIL] = items;
         ivars.mode.set(DETAIL);
         self.render_storage(None);
-        ivars.checked.borrow_mut().fill(true);
+        // Vêm marcados o app e os restos com o identificador dele; os achados só pelo nome
+        // (que pode coincidir com o de outro app) ficam para a pessoa marcar.
+        let marks: Vec<bool> = ivars.scan.borrow()[DETAIL]
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                i == 0 || (!id.is_empty() && item.path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&id)))
+            })
+            .collect();
+        ivars.checked.replace(marks);
         self.draw_rows();
         self.update_foot(None);
     }
@@ -526,6 +539,22 @@ fn disk() -> Option<(u64, u64)> {
     let attrs = NSFileManager::defaultManager().attributesOfFileSystemForPath_error(ns_string!("/")).ok()?;
     let bytes = |key: &NSString| Some(attrs.objectForKey(key)?.downcast::<NSNumber>().ok()?.unsignedLongLongValue());
     Some((bytes(unsafe { NSFileSystemFreeSize })?, bytes(unsafe { NSFileSystemSize })?))
+}
+
+/// Outro app, além do que está em `path`, usa este identificador?
+fn id_is_shared(id: &str, path: &Path) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let workspace = NSWorkspace::sharedWorkspace();
+    let ns_id = NSString::from_str(id);
+    let other = |url: Option<Retained<NSURL>>| {
+        url.and_then(|url| url.path()).is_some_and(|p| Path::new(&p.to_string()) != path)
+    };
+    workspace.URLsForApplicationsWithBundleIdentifier(&ns_id).iter().any(|url| other(Some(url)))
+        || workspace.runningApplications().iter().any(|app| {
+            app.bundleIdentifier().is_some_and(|running| running.to_string() == id) && other(app.bundleURL())
+        })
 }
 
 fn is_running(path: &Path) -> bool {
