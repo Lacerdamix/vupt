@@ -232,7 +232,7 @@ Pedido em 2026-12-23, a partir do mockup do manual da marca (`brand/Manual-de-ma
 | Overview | Cartões de entrada para as outras seções, com um número de resumo em cada | feito |
 | Windows | Lista de janelas abertas e ajustes do alternador | alternador pronto; tela a fazer |
 | Clipboard | Histórico com busca, fixar e apagar itens | histórico pronto; tela a fazer |
-| Storage | Caches, maiores arquivos, desinstalador com restos; sempre lista antes e manda para a Lixeira | caches e maiores arquivos feitos; desinstalador a fazer |
+| Storage | Caches, maiores arquivos, desinstalador com restos; sempre lista antes e manda para a Lixeira | feito (caches, maiores arquivos e desinstalador com restos); itens de login a fazer |
 | Memory | Uso de memória, processos que mais consomem | feito (só leitura; encerrar processo e CPU total a fazer) |
 | Settings | Atalhos, abrir no login, apps ignorados (edita o `config.toml`) | arquivo pronto; tela a fazer |
 

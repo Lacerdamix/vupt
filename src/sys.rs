@@ -150,6 +150,67 @@ pub fn can_trash(path: &Path, home: &Path) -> bool {
     lexical && real_parent() == Some(true)
 }
 
+/// Apps (filhos diretos das pastas dadas), do maior para o menor.
+/// ponytail: não entra em subpastas de /Applications (ex.: Utilitários).
+pub fn apps(dirs: &[PathBuf], max: usize) -> Vec<Item> {
+    let items = dirs
+        .iter()
+        .flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .map(|path| Item { size: disk_size(&path), path })
+        .collect();
+    top(items, max)
+}
+
+pub fn app_dirs(home: &Path) -> [PathBuf; 2] {
+    [PathBuf::from("/Applications"), home.join("Applications")]
+}
+
+/// O que um app deixa em `~/Library`, só por nome exato (identificador ou nome do app):
+/// melhor deixar um resto para trás do que levar dados de outro app.
+/// ponytail: não olha Group Containers (compartilhados entre apps) nem subpastas de fabricante.
+pub fn leftovers(home: &Path, id: &str, name: &str) -> Vec<Item> {
+    let safe = |text: &str| !text.is_empty() && !text.starts_with('.') && !text.contains('/');
+    let mut names = Vec::new();
+    if safe(id) && id.contains('.') {
+        for folder in ["Application Support", "Caches", "Logs", "HTTPStorages", "WebKit", "Containers", "Application Scripts"] {
+            names.push(format!("{folder}/{id}"));
+        }
+        names.push(format!("Preferences/{id}.plist"));
+        names.push(format!("Saved Application State/{id}.savedState"));
+        names.push(format!("HTTPStorages/{id}.binarycookies"));
+        names.push(format!("Cookies/{id}.binarycookies"));
+        names.push(format!("LaunchAgents/{id}.plist"));
+    }
+    if safe(name) && name != id {
+        for folder in ["Application Support", "Caches", "Logs"] {
+            names.push(format!("{folder}/{name}"));
+        }
+    }
+    names
+        .iter()
+        .map(|rel| home.join("Library").join(rel))
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .map(|path| Item { size: disk_size(&path), path })
+        .collect()
+}
+
+/// Um app pode ir para a Lixeira se for filho direto de /Applications ou de ~/Applications.
+pub fn can_trash_app(path: &Path, home: &Path) -> bool {
+    let is_app = path.extension().is_some_and(|ext| ext == "app")
+        && !path.components().any(|c| c == Component::ParentDir)
+        && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let system = Path::new("/Applications");
+    let place = match path.parent() {
+        Some(parent) if parent == system => fs::canonicalize(system).is_ok_and(|real| real == system),
+        Some(parent) => parent == home.join("Applications") && can_trash(path, home),
+        None => false,
+    };
+    is_app && place
+}
+
 /// "1,8 GB", "329 MB".
 pub fn human(bytes: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -224,6 +285,31 @@ mod tests {
         assert!(!can_trash(&home.join("Documentos/../../fora"), &home));
         assert!(!can_trash(Path::new("/etc/hosts"), &home));
         assert!(!can_trash(Path::new("Documentos/nota"), &home));
+        // Apps e restos.
+        fs::create_dir_all(home.join("Applications/Coisa.app/Contents")).unwrap();
+        fs::write(home.join("Applications/Coisa.app/Contents/bin"), vec![1u8; 50_000]).unwrap();
+        fs::create_dir_all(home.join("Applications/pasta")).unwrap();
+        fs::create_dir_all(home.join("Library/Application Support/Coisa")).unwrap();
+        fs::create_dir_all(home.join("Library/Application Support/Coisa Outra")).unwrap();
+        fs::create_dir_all(home.join("Library/Preferences")).unwrap();
+        fs::write(home.join("Library/Preferences/br.teste.coisa.plist"), b"x").unwrap();
+        fs::write(home.join("Library/Preferences/br.teste.coisa2.plist"), b"x").unwrap();
+        let found = apps(&app_dirs(&home)[1..], 10);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("Coisa.app") && found[0].size >= 50_000);
+        let mut rest: Vec<_> = leftovers(&home, "br.teste.coisa", "Coisa").into_iter().map(|i| i.path).collect();
+        rest.sort();
+        assert_eq!(rest, [
+            home.join("Library/Application Support/Coisa"),
+            home.join("Library/Preferences/br.teste.coisa.plist"),
+        ]);
+        assert!(leftovers(&home, "", "").is_empty());
+        assert!(leftovers(&home, "../x", "a/b").is_empty());
+        assert!(can_trash_app(&home.join("Applications/Coisa.app"), &home));
+        assert!(!can_trash_app(&home.join("Applications/pasta"), &home));
+        assert!(!can_trash_app(&home.join("Documentos/sub/Coisa.app"), &home));
+        assert!(!can_trash_app(Path::new("/System/Applications/Mail.app"), &home));
+
         // Pasta trocada por link para fora da pasta pessoal: recusa.
         let outside = std::env::temp_dir().join(format!("vupt-fora-{}", std::process::id()));
         fs::create_dir_all(&outside).unwrap();
