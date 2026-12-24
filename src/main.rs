@@ -20,8 +20,14 @@ use objc2_foundation::{ns_string, NSData, NSSize};
 fn main() {
     let mtm = MainThreadMarker::new().expect("precisa rodar na thread principal");
     let app = NSApplication::sharedApplication(mtm);
-    // Sem ícone no Dock, mesmo rodando fora do .app (no bundle, LSUIElement faz o mesmo).
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    // Aberto pela pessoa, fica no Dock até ela fechar (⌘Q); no login (--background), só na
+    // barra de menus. Quem decide o que o ⌘Q faz é o window.rs.
+    let background = std::env::args().any(|arg| arg == "--background") || std::env::var_os("VUPT_SNAPSHOT").is_some();
+    app.setActivationPolicy(if background {
+        NSApplicationActivationPolicy::Accessory
+    } else {
+        NSApplicationActivationPolicy::Regular
+    });
 
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
@@ -38,7 +44,7 @@ fn main() {
         }
     }
     let menu = NSMenu::new(mtm);
-    window::init(mtm, &menu, &app);
+    window::init(mtm, &menu, &app, &item);
     if config::get().clipboard_enabled {
         clipboard::init(mtm, &menu);
     }
@@ -56,17 +62,16 @@ fn main() {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
     config::sync_login_item();
-    // Sem alvo, a ação sobe até o NSApplication, que responde a terminate:.
+    // Sem alvo, a ação sobe até o delegate do app (window.rs), que sai de verdade.
     let quit = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc(),
             ns_string!("Sair do Vupt"),
-            Some(sel!(terminate:)),
+            Some(sel!(reallyQuit:)),
             ns_string!("q"),
         )
     };
     menu.addItem(&quit);
-    item.setMenu(Some(&menu));
 
     if let Ok(dir) = std::env::var("VUPT_SNAPSHOT") {
         window::snapshot(&dir);
@@ -74,8 +79,7 @@ fn main() {
     }
     permissions::when_trusted(hotkeys::install);
 
-    // Aberto pelo Finder ou por Apps, mostra a janela; no login (--background), só o ícone.
-    if !std::env::args().any(|arg| arg == "--background") {
+    if !background {
         window::show();
     }
 

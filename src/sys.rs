@@ -23,6 +23,7 @@ impl Mem {
 
 #[derive(Debug, PartialEq)]
 pub struct Proc {
+    pub pid: i32,
     pub name: String,
     pub rss: u64,
     pub cpu: String,
@@ -52,9 +53,9 @@ pub fn parse_ps(out: &str, max: usize) -> Vec<Proc> {
     out.lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
-            let (_pid, rss, cpu) = (parts.next()?, parts.next()?, parts.next()?);
+            let (pid, rss, cpu) = (parts.next()?.parse().ok()?, parts.next()?, parts.next()?);
             let name = parts.collect::<Vec<_>>().join(" ");
-            Some(Proc { name, rss: rss.parse::<u64>().ok()? * 1024, cpu: cpu.to_string() })
+            Some(Proc { pid, name, rss: rss.parse::<u64>().ok()? * 1024, cpu: cpu.to_string() })
         })
         .take(max)
         .collect()
@@ -250,6 +251,7 @@ mod tests {
         let procs = parse_ps(out, 5);
         assert_eq!(procs.len(), 2);
         assert_eq!(procs[0].name, "Claude Helper (Renderer)");
+        assert_eq!(procs[0].pid, 96482);
         assert_eq!(procs[0].rss, 329632 * 1024);
         assert_eq!(procs[1].cpu, "0.0");
         assert_eq!(parse_ps(out, 1).len(), 1);

@@ -1,47 +1,76 @@
-//! Janela principal: barra lateral e seções (mockup da pág. 6 do manual da marca).
-//! Só consome enquanto está aberta: o temporizador nasce ao abrir e morre ao fechar.
+//! Painel principal, no estilo da Central de Controle: abre sob o ícone da barra de menus,
+//! fecha ao clicar fora e guarda o que já foi analisado entre uma abertura e outra.
+//! Só consome enquanto está aberto: o temporizador nasce ao abrir e morre ao fechar.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Instant;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor, NSFont,
-    NSImage, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSTextAlignment, NSTextField,
-    NSTitlePosition, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor,
+    NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSImage, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSPanel, NSRunningApplication, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowButton,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     ns_string, NSBundle, NSData, NSFileManager, NSFileSystemFreeSize, NSFileSystemSize, NSHomeDirectory,
     NSNotification, NSNumber, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
-use crate::sys;
+use crate::{clipboard, config, permissions, switcher, sys};
 
-const W: f64 = 880.0;
-const H: f64 = 560.0;
-const SIDE: f64 = 200.0;
-const PAGE_W: f64 = W - SIDE;
-const PAD: f64 = 32.0;
-const BAR_W: f64 = PAGE_W - 2.0 * PAD;
-const ROWS: usize = 12;
-const MEMORY: usize = 4;
+const W: f64 = 400.0;
+const H: f64 = 620.0;
+const PAD: f64 = 16.0;
+const BAR_W: f64 = W - 2.0 * PAD;
+const TILE_W: f64 = (BAR_W - 12.0) / 2.0;
+const TILE_H: f64 = 100.0;
+
+// Páginas, na ordem de `SECTIONS`.
+const HOME: usize = 0;
+const WINDOWS: usize = 1;
+const CLIPBOARD: usize = 2;
 const STORAGE: usize = 3;
-const ST_ROWS: usize = 10;
+const MEMORY: usize = 4;
+const SETTINGS: usize = 5;
+
+/// Linhas das listas de janelas e do histórico.
+const LIST_ROWS: usize = 12;
+const RECENT: usize = 5;
+const ROWS: usize = 13;
+const ST_ROWS: usize = 12;
 /// Abaixo disto não vale a linha na lista.
 const MIN_CACHE: u64 = 10 << 20;
 const MIN_BIG: u64 = 100 << 20;
 /// Quantos itens cada lista guarda; a tela mostra `ST_ROWS` por página.
 const LIST_MAX: usize = 60;
 /// Abas: nome, x e largura.
-const ST_MODES: [(&str, f64, f64); 3] = [("Caches", 0.0, 60.0), ("Maiores arquivos", 76.0, 130.0), ("Apps", 222.0, 50.0)];
+const ST_MODES: [(&str, f64, f64); 3] = [("Caches", 0.0, 56.0), ("Maiores arquivos", 66.0, 112.0), ("Apps", 188.0, 40.0)];
 const APPS: usize = 2;
 /// Lista do app escolhido na aba Apps: o app e o que ele deixou em ~/Library.
 const DETAIL: usize = 3;
+
+// Ações rápidas (tag do botão), na ordem das linhas de Ajustes.
+const Q_LOGIN: usize = 0;
+const Q_DOCK: usize = 1;
+const Q_PAUSE: usize = 2;
+const Q_AX: usize = 3;
+const Q_CONFIG: usize = 4;
+const Q_QUIT: usize = 5;
+const SETTINGS_ROWS: [&str; 6] = [
+    "Abrir no login",
+    "Mostrar no Dock",
+    "Clipboard",
+    "Permissão de Acessibilidade",
+    "Editar o config.toml",
+    "Encerrar o Vupt",
+];
 
 // Cores do kit (brand/tokens).
 const CARBON: u32 = 0x111113;
@@ -58,40 +87,64 @@ const SECTIONS: [(&str, &[u8]); 6] = [
     ("Memória", include_bytes!("../brand/icons/ui/memory.svg")),
     ("Ajustes", include_bytes!("../brand/icons/ui/settings.svg")),
 ];
-
-/// Texto das seções que ainda não têm tela própria.
-const NOTES: [&str; 6] = [
-    "",
-    "⌥Tab alterna entre as janelas abertas.\n←/→ navega · M minimiza · W fecha a janela · Q encerra o app.\n\nEm construção: lista de janelas e ajustes do alternador.",
-    "⌘⇧V abre o histórico com busca.\n\nEm construção: histórico nesta janela, fixar e apagar itens.",
-    "",
-    "",
-    "Os ajustes ficam em ~/.config/vupt/config.toml.\n\nEm construção: editar atalhos, abrir no login e apps ignorados por aqui.",
-];
+/// Blocos da tela inicial, na ordem em que aparecem.
+const TILES: [usize; 4] = [CLIPBOARD, WINDOWS, STORAGE, MEMORY];
 
 thread_local! {
     static CONTROLLER: OnceCell<Retained<Controller>> = const { OnceCell::new() };
 }
 
-struct NavItem {
+/// Bloco da tela inicial: o resumo e a barrinha (memória e disco).
+struct Tile {
+    value: Retained<NSTextField>,
+    bar: Retained<NSBox>,
+}
+
+/// Linha clicável de uma lista: fundo, texto e o canto direito.
+struct Row {
     cell: Retained<NSBox>,
-    label: Retained<NSTextField>,
-    icon: Retained<NSImageView>,
+    main: Retained<NSTextField>,
+    side: Retained<NSTextField>,
+}
+
+/// Linha de processo: nome, memória, CPU e o botão "Encerrar".
+struct ProcRow {
+    labels: [Retained<NSTextField>; 3],
+    quit: Retained<NSBox>,
 }
 
 struct Ivars {
-    window: Retained<NSWindow>,
+    panel: Retained<NSPanel>,
+    item: Retained<NSStatusItem>,
+    menu: Retained<NSMenu>,
     pages: Vec<Retained<NSView>>,
-    nav: Vec<NavItem>,
-    /// Resumo de cada cartão da visão geral, na ordem das seções 1 a 4.
-    cards: Vec<Retained<NSTextField>>,
+    /// Linha de aviso no pé de cada página.
+    foots: Vec<Retained<NSTextField>>,
+    tiles: Vec<Tile>,
+    recent: Vec<Row>,
+    /// Interruptores da tela inicial: clipboard e Dock.
+    toggles: Vec<Row>,
+    win_rows: Vec<Row>,
+    wins: RefCell<Vec<switcher::Win>>,
+    clip_rows: Vec<Row>,
+    clip_offset: Cell<usize>,
+    clip_pager: Retained<NSTextField>,
+    clip_clear: (Retained<NSBox>, Retained<NSTextField>),
+    /// "Limpar" pede um segundo clique.
+    clear_armed: Cell<bool>,
+    set_rows: Vec<Row>,
     mem_head: Retained<NSTextField>,
-    mem_stats: Retained<NSTextField>,
+    mem_stats: [Retained<NSTextField>; 2],
     bar: Retained<NSBox>,
-    rows: Vec<[Retained<NSTextField>; 3]>,
+    rows: Vec<ProcRow>,
+    procs: RefCell<Vec<sys::Proc>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     current: Cell<usize>,
     total_mem: u64,
+    /// Quando o painel fechou por perder o foco: o clique no ícone que causou isso não o reabre.
+    closed_at: Cell<Option<Instant>>,
+    /// "Sair do Vupt" de verdade; sem isto, encerrar só tira o app do Dock.
+    really_quit: Cell<bool>,
     st_head: Retained<NSTextField>,
     st_bar: Retained<NSBox>,
     st_tabs: Vec<Retained<NSTextField>>,
@@ -102,7 +155,6 @@ struct Ivars {
     /// Primeiro item da página mostrada.
     offset: Cell<usize>,
     st_pager: Retained<NSTextField>,
-    st_foot: Retained<NSTextField>,
     /// Botão "Mover para a Lixeira": fundo e texto, que mudam quando há algo marcado.
     st_trash: (Retained<NSBox>, Retained<NSTextField>),
     /// Caches, maiores arquivos, apps e o detalhe do app escolhido.
@@ -124,20 +176,36 @@ define_class!(
     unsafe impl NSObjectProtocol for Controller {}
 
     unsafe impl NSWindowDelegate for Controller {
-        #[unsafe(method(windowWillClose:))]
-        fn will_close(&self, _notification: &NSNotification) {
-            if let Some(timer) = self.ivars().timer.take() {
-                timer.invalidate();
+        /// Clicou fora: fecha, como a Central de Controle.
+        #[unsafe(method(windowDidResignKey:))]
+        fn resigned_key(&self, _notification: &NSNotification) {
+            if self.ivars().panel.isVisible() {
+                self.hide();
+                self.ivars().closed_at.set(Some(Instant::now()));
             }
         }
     }
 
     unsafe impl NSApplicationDelegate for Controller {
-        /// Abrir o app pelo Finder ou por Apps com ele já rodando mostra a janela.
+        /// Abrir o app de novo (Finder, Apps, Spotlight, Dock) devolve o ícone ao Dock e mostra o painel.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+        fn reopen(&self, app: &NSApplication, _visible: bool) -> bool {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
             self.show();
             true
+        }
+
+        /// ⌘Q e "Encerrar" do Dock só tiram o Vupt do Dock: ele segue na barra de menus.
+        /// Sai de verdade por "Sair do Vupt" ou quando o sistema está encerrando a sessão.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, app: &NSApplication) -> NSApplicationTerminateReply {
+            let in_dock = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+            if self.ivars().really_quit.get() || !in_dock || system_is_quitting() {
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+            self.hide();
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            NSApplicationTerminateReply::TerminateCancel
         }
     }
 
@@ -147,10 +215,117 @@ define_class!(
             self.select(sender.tag() as usize);
         }
 
+        #[unsafe(method(hide:))]
+        fn hide_action(&self, _sender: Option<&AnyObject>) {
+            self.hide();
+        }
+
+        /// Clique no ícone da barra: abre ou fecha o painel. Clique direito (ou com ⌃/⌥): o menu.
+        #[unsafe(method(statusClicked:))]
+        fn status_clicked(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            let mtm = self.mtm();
+            let wants_menu = NSApplication::sharedApplication(mtm).currentEvent().is_some_and(|event| {
+                let mods = event.modifierFlags();
+                event.r#type() == NSEventType::RightMouseUp
+                    || mods.contains(NSEventModifierFlags::Control)
+                    || mods.contains(NSEventModifierFlags::Option)
+            });
+            if wants_menu {
+                // Com menu, o clique abre o menu; tirando em seguida, o próximo clique volta a ser nosso.
+                ivars.item.setMenu(Some(&ivars.menu));
+                if let Some(button) = ivars.item.button(mtm) {
+                    unsafe { button.performClick(None) };
+                }
+                ivars.item.setMenu(None);
+            } else if ivars.panel.isVisible() {
+                self.hide();
+            } else if ivars.closed_at.get().is_none_or(|at| at.elapsed().as_millis() > 300) {
+                self.show();
+            }
+        }
+
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: Option<&AnyObject>) {
             self.refresh();
             self.poll_scan();
+        }
+
+        #[unsafe(method(quick:))]
+        fn quick(&self, sender: &NSButton) {
+            self.quick_action(sender.tag() as usize);
+        }
+
+        #[unsafe(method(reallyQuit:))]
+        fn really_quit(&self, _sender: Option<&AnyObject>) {
+            self.quick_action(Q_QUIT);
+        }
+
+        /// Recentes da tela inicial: copia o item, pronto para colar.
+        #[unsafe(method(recentCopy:))]
+        fn recent_copy(&self, sender: &NSButton) {
+            self.copy(sender.tag() as usize, HOME);
+        }
+
+        #[unsafe(method(clipCopy:))]
+        fn clip_copy(&self, sender: &NSButton) {
+            self.copy(self.ivars().clip_offset.get() + sender.tag() as usize, CLIPBOARD);
+        }
+
+        #[unsafe(method(clipDelete:))]
+        fn clip_delete(&self, sender: &NSButton) {
+            clipboard::remove(self.ivars().clip_offset.get() + sender.tag() as usize);
+            self.draw_clips();
+        }
+
+        /// Página anterior (tag 0) ou próxima (tag 1) do histórico.
+        #[unsafe(method(clipPage:))]
+        fn clip_page(&self, sender: &NSButton) {
+            let ivars = self.ivars();
+            let offset = ivars.clip_offset.get();
+            if sender.tag() == 0 {
+                ivars.clip_offset.set(offset.saturating_sub(LIST_ROWS));
+            } else if offset + LIST_ROWS < clipboard::count() {
+                ivars.clip_offset.set(offset + LIST_ROWS);
+            }
+            self.draw_clips();
+        }
+
+        /// Apagar o histórico não tem volta: o primeiro clique só arma, o segundo apaga.
+        #[unsafe(method(clipClear:))]
+        fn clip_clear(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            if clipboard::count() == 0 {
+                return;
+            }
+            if ivars.clear_armed.replace(true) {
+                clipboard::clear();
+                self.say(CLIPBOARD, "Histórico apagado.");
+            } else {
+                self.say(CLIPBOARD, "Isso apaga todo o histórico e não tem volta. Clique de novo para confirmar.");
+            }
+            self.draw_clips();
+        }
+
+        #[unsafe(method(winFocus:))]
+        fn win_focus(&self, sender: &NSButton) {
+            if let Some(win) = self.ivars().wins.borrow().get(sender.tag() as usize) {
+                win.focus();
+            }
+            self.hide();
+        }
+
+        /// Pede ao app para fechar, como ⌘Q: ele ainda pode perguntar sobre o que não foi salvo.
+        #[unsafe(method(procQuit:))]
+        fn proc_quit(&self, sender: &NSButton) {
+            let ivars = self.ivars();
+            let Some((pid, name)) = ivars.procs.borrow().get(sender.tag() as usize).map(|p| (p.pid, p.name.clone())) else {
+                return;
+            };
+            if let Some(app) = app_of(pid) {
+                app.terminate();
+                self.say(MEMORY, &format!("Pedi para o {name} fechar."));
+            }
         }
 
         #[unsafe(method(storageMode:))]
@@ -255,17 +430,14 @@ define_class!(
             self.refresh();
         }
 
-        #[unsafe(method(showWindow:))]
-        fn show_window(&self, _sender: Option<&AnyObject>) {
-            self.show();
-        }
     }
 );
 
 impl Controller {
     fn show(&self) {
         let ivars = self.ivars();
-        self.refresh();
+        let mtm = self.mtm();
+        self.select(ivars.current.get());
         if ivars.timer.borrow().is_none() {
             let timer = unsafe {
                 NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
@@ -278,10 +450,152 @@ impl Controller {
             };
             ivars.timer.replace(Some(timer));
         }
-        // O app é só um ícone na barra; sem ativar, a janela abriria atrás das outras.
+        // Logo abaixo do ícone da barra de menus, sem sair da tela.
+        let anchor = ivars.item.button(mtm).and_then(|button| button.window());
+        match anchor {
+            Some(anchor) => {
+                let frame = anchor.frame();
+                let mut x = frame.origin.x + frame.size.width / 2.0 - W / 2.0;
+                if let Some(screen) = anchor.screen() {
+                    let visible = screen.visibleFrame();
+                    x = x.min(visible.origin.x + visible.size.width - W - 8.0).max(visible.origin.x + 8.0);
+                }
+                ivars.panel.setFrameOrigin(NSPoint::new(x, frame.origin.y - H - 6.0));
+            }
+            None => ivars.panel.center(),
+        }
+        // Sem ativar, o painel abriria atrás das outras janelas e não fecharia ao clicar fora.
         #[allow(deprecated)]
-        NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
-        ivars.window.makeKeyAndOrderFront(None);
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        ivars.panel.makeKeyAndOrderFront(None);
+    }
+
+    fn hide(&self) {
+        let ivars = self.ivars();
+        if let Some(timer) = ivars.timer.take() {
+            timer.invalidate();
+        }
+        ivars.panel.orderOut(None);
+    }
+
+    fn say(&self, page: usize, text: &str) {
+        self.ivars().foots[page].setStringValue(&NSString::from_str(text));
+    }
+
+    fn quick_action(&self, action: usize) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        let open = |url: Option<Retained<NSURL>>| {
+            if let Some(url) = url {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+        };
+        match action {
+            Q_LOGIN => config::set_login_item(!config::login_item()),
+            Q_DOCK => {
+                let on = app.activationPolicy() != NSApplicationActivationPolicy::Regular;
+                app.setActivationPolicy(if on {
+                    NSApplicationActivationPolicy::Regular
+                } else {
+                    NSApplicationActivationPolicy::Accessory
+                });
+            }
+            Q_PAUSE => clipboard::toggle_pause(),
+            // Só abre a tela certa dos Ajustes do Sistema; quem concede é a pessoa.
+            Q_AX => open(NSURL::URLWithString(ns_string!(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            ))),
+            Q_CONFIG => {
+                let path = home().join(".config/vupt/config.toml");
+                open(Some(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))));
+            }
+            Q_QUIT => {
+                self.ivars().really_quit.set(true);
+                app.terminate(None);
+            }
+            _ => {}
+        }
+        self.sync_toggles();
+    }
+
+    /// Estado dos interruptores da tela inicial e das linhas de Ajustes.
+    fn sync_toggles(&self) {
+        let ivars = self.ivars();
+        let app = NSApplication::sharedApplication(self.mtm());
+        let dock = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+        let recording = config::get().clipboard_enabled && !clipboard::paused();
+        let clip = if !config::get().clipboard_enabled {
+            "Desligado"
+        } else if recording {
+            "Gravando"
+        } else {
+            "Pausado"
+        };
+        for (toggle, on, state) in [(&ivars.toggles[0], recording, clip), (&ivars.toggles[1], dock, if dock { "Visível" } else { "Oculto" })] {
+            toggle.cell.setFillColor(&color(if on { VOLT } else { GRAPHITE }, if on { 0.16 } else { 1.0 }));
+            toggle.main.setTextColor(Some(&color(if on { VOLT } else { CLOUD }, 1.0)));
+            toggle.side.setStringValue(&NSString::from_str(state));
+        }
+        let states = [
+            if config::login_item() { "Ligado" } else { "Desligado" },
+            if dock { "Sim" } else { "Não" },
+            clip,
+            if permissions::trusted() { "Concedida" } else { "Falta conceder" },
+            "Abrir",
+            "",
+        ];
+        for (row, state) in ivars.set_rows.iter().zip(states) {
+            row.side.setStringValue(&NSString::from_str(state));
+        }
+    }
+
+    fn copy(&self, index: usize, page: usize) {
+        if clipboard::copy(index) {
+            self.say(page, "Copiado. É só colar com ⌘V.");
+        }
+    }
+
+    /// Preenche a página do histórico.
+    fn draw_clips(&self) {
+        let ivars = self.ivars();
+        let count = clipboard::count();
+        let mut offset = ivars.clip_offset.get();
+        if offset >= count {
+            offset = count.saturating_sub(1) / LIST_ROWS * LIST_ROWS;
+            ivars.clip_offset.set(offset);
+        }
+        fill(&ivars.clip_rows, &clipboard::recent(offset, LIST_ROWS), "×");
+        let pager = match count {
+            0 => "Nada copiado ainda.".to_string(),
+            _ => format!("{}–{} de {count}", offset + 1, (offset + LIST_ROWS).min(count)),
+        };
+        ivars.clip_pager.setStringValue(&NSString::from_str(&pager));
+        let armed = ivars.clear_armed.get() && count > 0;
+        ivars.clip_clear.0.setFillColor(&color(if armed { VOLT } else { GRAPHITE }, 1.0));
+        ivars.clip_clear.1.setTextColor(Some(&color(if armed { CARBON } else { CLOUD }, 1.0)));
+        ivars.clip_clear.1.setStringValue(if armed { ns_string!("Confirmar") } else { ns_string!("Limpar") });
+    }
+
+    /// Lê as janelas abertas (precisa da permissão de Acessibilidade).
+    fn draw_windows(&self) {
+        let ivars = self.ivars();
+        let trusted = permissions::trusted();
+        let wins = if trusted { switcher::windows() } else { Vec::new() };
+        let texts: Vec<String> = wins.iter().map(|win| win.text()).collect();
+        fill(&ivars.win_rows, &texts, "");
+        let keys = config::get().switcher_hotkey.text();
+        self.say(
+            WINDOWS,
+            &if !trusted {
+                "Falta a permissão de Acessibilidade (veja em Ajustes).".to_string()
+            } else if wins.is_empty() {
+                "Nenhuma janela aberta.".to_string()
+            } else if wins.len() > LIST_ROWS {
+                format!("Mais {} em {keys} · clique traz a janela para a frente", wins.len() - LIST_ROWS)
+            } else {
+                format!("Clique traz a janela · {keys} alterna · M minimiza · W fecha")
+            },
+        );
+        ivars.wins.replace(wins);
     }
 
     fn toggle_row(&self, row: usize) {
@@ -434,7 +748,7 @@ impl Controller {
         } else if ivars.rx.borrow().is_some() {
             "Analisando… pode levar um minuto.".to_string()
         } else if !ivars.scanned.get() {
-            "Clique em Analisar. Nada é apagado: você marca e o Vupt manda para a Lixeira.".to_string()
+            "Clique em Analisar. Nada é apagado: vai para a Lixeira.".to_string()
         } else if items.is_empty() {
             "Nada grande o bastante por aqui.".to_string()
         } else if mode == APPS {
@@ -442,7 +756,7 @@ impl Controller {
         } else {
             "Marque o que quer mover para a Lixeira.".to_string()
         };
-        ivars.st_foot.setStringValue(&NSString::from_str(&text));
+        self.say(STORAGE, &text);
         let on = !checked.is_empty();
         ivars.st_trash.0.setFillColor(&color(if on { VOLT } else { GRAPHITE }, 1.0));
         ivars.st_trash.1.setTextColor(Some(&color(if on { CARBON } else { MUTED }, 1.0)));
@@ -457,49 +771,66 @@ impl Controller {
         for (i, page) in ivars.pages.iter().enumerate() {
             page.setHidden(i != index);
         }
-        for (i, item) in ivars.nav.iter().enumerate() {
-            let on = i == index;
-            let tint = color(if on { VOLT } else { MUTED }, 1.0);
-            let fill = if on { color(VOLT, 0.12) } else { NSColor::clearColor() };
-            let text = color(if on { VOLT } else { CLOUD }, 1.0);
-            item.cell.setFillColor(&fill);
-            item.label.setTextColor(Some(&text));
-            item.icon.setContentTintColor(Some(&tint));
+        ivars.clear_armed.set(false);
+        match index {
+            HOME => self.say(HOME, "Clique direito no ícone da barra de menus abre o menu."),
+            WINDOWS => self.draw_windows(),
+            CLIPBOARD => {
+                ivars.clip_offset.set(0);
+                self.say(CLIPBOARD, &format!("Clique copia · × apaga · {} busca e cola direto", config::get().clipboard_hotkey.text()));
+            }
+            MEMORY => self.say(MEMORY, "Encerrar pede ao app para fechar, como ⌘Q."),
+            SETTINGS => self.say(SETTINGS, concat!("Vupt ", env!("CARGO_PKG_VERSION"), " · nada sai do seu Mac.")),
+            _ => {}
         }
+        self.sync_toggles();
         self.refresh();
     }
 
-    /// ponytail: roda `vm_stat` e `ps` na thread principal a cada 2 s com a janela aberta;
-    /// passar para uma thread se a janela engasgar.
+    /// ponytail: roda `vm_stat` e `ps` na thread principal a cada 2 s com o painel aberto;
+    /// passar para uma thread se o painel engasgar.
     fn refresh(&self) {
         let ivars = self.ivars();
         let current = ivars.current.get();
-        let mem = sys::memory();
         let total = ivars.total_mem;
-        let head = match &mem {
-            Some(mem) => format!("{} de {} em uso", sys::human(mem.used()), sys::human(total)),
-            None => "Não foi possível ler a memória".to_string(),
-        };
-        if current == 0 {
+        let disk_frac = |free: u64, total: u64| (1.0 - free as f64 / total.max(1) as f64).clamp(0.0, 1.0);
+        if current == HOME {
             let apps = NSWorkspace::sharedWorkspace()
                 .runningApplications()
                 .iter()
                 .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
                 .count();
+            let clips = clipboard::count();
+            let mem = sys::memory();
+            let disk = disk();
             let texts = [
-                format!("{apps} apps abertos"),
-                format!("{} itens no histórico", crate::clipboard::count()),
-                disk().map_or("—".to_string(), |(free, _)| format!("{} livres", sys::human(free))),
-                head.clone(),
+                format!("{clips} {}", if clips == 1 { "item" } else { "itens" }),
+                format!("{apps} {}", if apps == 1 { "app aberto" } else { "apps abertos" }),
+                disk.map_or("—".to_string(), |(free, _)| format!("{} livres", sys::human(free))),
+                mem.as_ref().map_or("—".to_string(), |mem| format!("{} de {}", sys::human(mem.used()), sys::human(total))),
             ];
-            for (label, text) in ivars.cards.iter().zip(texts) {
-                label.setStringValue(&NSString::from_str(&text));
+            let fracs = [
+                0.0,
+                0.0,
+                disk.map_or(0.0, |(free, total)| disk_frac(free, total)),
+                mem.map_or(0.0, |mem| (mem.used() as f64 / total.max(1) as f64).min(1.0)),
+            ];
+            for ((tile, text), frac) in ivars.tiles.iter().zip(texts).zip(fracs) {
+                tile.value.setStringValue(&NSString::from_str(&text));
+                tile.bar.setFrameSize(NSSize::new((TILE_W - 28.0) * frac, 4.0));
             }
+            let mut recent = clipboard::recent(0, RECENT);
+            if recent.is_empty() {
+                recent.push("Copie algo e ele aparece aqui.".to_string());
+            }
+            fill(&ivars.recent, &recent, "");
+        }
+        if current == CLIPBOARD {
+            self.draw_clips();
         }
         if current == STORAGE {
             if let Some((free, total)) = disk() {
-                let frac = (1.0 - free as f64 / total.max(1) as f64).clamp(0.0, 1.0);
-                ivars.st_bar.setFrameSize(NSSize::new(BAR_W * frac, 10.0));
+                ivars.st_bar.setFrameSize(NSSize::new(BAR_W * disk_frac(free, total), 8.0));
                 ivars.st_head.setStringValue(&NSString::from_str(&format!(
                     "{} livres de {}",
                     sys::human(free),
@@ -508,29 +839,74 @@ impl Controller {
             }
         }
         if current == MEMORY {
-            ivars.mem_head.setStringValue(&NSString::from_str(&head));
-            if let Some(mem) = &mem {
-                let frac = (mem.used() as f64 / total.max(1) as f64).min(1.0);
-                ivars.bar.setFrameSize(NSSize::new(BAR_W * frac, 10.0));
-                ivars.mem_stats.setStringValue(&NSString::from_str(&format!(
-                    "Apps {}  ·  Residente {}  ·  Comprimida {}  ·  Disponível {}",
-                    sys::human(mem.app),
-                    sys::human(mem.wired),
-                    sys::human(mem.compressed),
-                    sys::human(total.saturating_sub(mem.used())),
-                )));
+            match sys::memory() {
+                Some(mem) => {
+                    let frac = (mem.used() as f64 / total.max(1) as f64).min(1.0);
+                    ivars.bar.setFrameSize(NSSize::new(BAR_W * frac, 8.0));
+                    let texts = [
+                        format!("{} de {} em uso", sys::human(mem.used()), sys::human(total)),
+                        format!("Apps {}  ·  Residente {}", sys::human(mem.app), sys::human(mem.wired)),
+                        format!(
+                            "Comprimida {}  ·  Disponível {}",
+                            sys::human(mem.compressed),
+                            sys::human(total.saturating_sub(mem.used()))
+                        ),
+                    ];
+                    for (label, text) in [&ivars.mem_head, &ivars.mem_stats[0], &ivars.mem_stats[1]].iter().zip(texts) {
+                        label.setStringValue(&NSString::from_str(&text));
+                    }
+                }
+                None => ivars.mem_head.setStringValue(ns_string!("Não foi possível ler a memória")),
             }
             let procs = sys::top_processes(ROWS);
             for (i, row) in ivars.rows.iter().enumerate() {
-                let texts = match procs.get(i) {
+                let proc = procs.get(i);
+                let texts = match proc {
                     Some(p) => [p.name.clone(), sys::human(p.rss), format!("{} %", p.cpu.replace('.', ","))],
                     None => Default::default(),
                 };
-                for (label, text) in row.iter().zip(texts) {
+                for (label, text) in row.labels.iter().zip(texts) {
                     label.setStringValue(&NSString::from_str(&text));
                 }
+                row.quit.setHidden(proc.is_none_or(|p| app_of(p.pid).is_none()));
             }
+            ivars.procs.replace(procs);
         }
+    }
+}
+
+/// Põe os textos nas linhas e esconde as que sobram.
+fn fill(rows: &[Row], texts: &[String], side: &str) {
+    for (i, row) in rows.iter().enumerate() {
+        let text = texts.get(i);
+        row.cell.setHidden(text.is_none());
+        row.main.setStringValue(&NSString::from_str(text.map_or("", |t| t.as_str())));
+        row.side.setStringValue(&NSString::from_str(side));
+    }
+}
+
+/// O processo é um app com ícone no Dock (e não o próprio Vupt)? Só esses têm "Encerrar".
+fn app_of(pid: i32) -> Option<Retained<NSRunningApplication>> {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid).filter(|app| {
+        pid != std::process::id() as i32 && app.activationPolicy() == NSApplicationActivationPolicy::Regular
+    })
+}
+
+/// O pedido de encerrar veio do sistema (logout, reiniciar, desligar)? Nesses casos o evento
+/// "quit" traz o motivo em 'why?'; o ⌘Q e o "Encerrar" do Dock não trazem.
+fn system_is_quitting() -> bool {
+    // SAFETY: mensagens simples a objetos do Foundation; ponteiros nulos são checados.
+    unsafe {
+        let manager: *mut AnyObject = msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager];
+        if manager.is_null() {
+            return false;
+        }
+        let event: *mut AnyObject = msg_send![manager, currentAppleEvent];
+        if event.is_null() {
+            return false;
+        }
+        let why: *mut AnyObject = msg_send![event, attributeDescriptorForKeyword: 0x7768_793Fu32];
+        !why.is_null()
     }
 }
 
@@ -633,146 +1009,253 @@ fn click(mtm: MainThreadMarker, frame: NSRect, title: &str, section: usize) -> R
     button
 }
 
-pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
-    let style = NSWindowStyleMask::Titled
-        | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::FullSizeContentView;
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H)),
-            style,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(ns_string!("Vupt"));
-    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-    window.setTitlebarAppearsTransparent(true);
-    window.setBackgroundColor(Some(&color(CARBON, 1.0)));
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-    window.center();
-    let content = window.contentView().expect("janela sem contentView");
-    let mut actions = Vec::new();
+/// Lista de linhas clicáveis, uma embaixo da outra. A tag do botão é o número da linha.
+#[allow(clippy::too_many_arguments)]
+fn rows(
+    mtm: MainThreadMarker,
+    page: &NSView,
+    top: f64,
+    count: usize,
+    h: f64,
+    side_w: f64,
+    title: &str,
+    action: Sel,
+    actions: &mut Vec<(Retained<NSButton>, Sel)>,
+) -> Vec<Row> {
+    (0..count)
+        .map(|r| {
+            let frame = rect(H, PAD, top + r as f64 * (h + 6.0), BAR_W, h);
+            let cell = boxed(mtm, frame, &color(GRAPHITE, 1.0), 8.0);
+            let main = label(mtm, "", 13.0, false, CLOUD, rect(h, 12.0, (h - 17.0) / 2.0, BAR_W - 28.0 - side_w, 17.0));
+            main.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            let side = label(mtm, "", 12.0, false, MUTED, rect(h, BAR_W - 12.0 - side_w, (h - 16.0) / 2.0, side_w, 16.0));
+            side.setAlignment(NSTextAlignment::Right);
+            cell.addSubview(&main);
+            cell.addSubview(&side);
+            page.addSubview(&cell);
+            let button = click(mtm, frame, title, r);
+            page.addSubview(&button);
+            actions.push((button, action));
+            Row { cell, main, side }
+        })
+        .collect()
+}
 
-    // Barra lateral.
-    content.addSubview(&icon(
-        mtm,
-        include_bytes!("../brand/logos/wordmark-dark.svg"),
-        CLOUD,
-        rect(H, 20.0, 40.0, 88.0, 42.0),
-    ));
-    let mut nav = Vec::new();
-    for (i, (name, svg)) in SECTIONS.iter().enumerate() {
-        let frame = rect(H, 12.0, 104.0 + i as f64 * 40.0, SIDE - 24.0, 34.0);
-        let cell = boxed(mtm, frame, &NSColor::clearColor(), 8.0);
-        let image = icon(mtm, svg, MUTED, rect(34.0, 10.0, 8.0, 18.0, 18.0));
-        let text = label(mtm, name, 13.0, false, CLOUD, rect(34.0, 38.0, 8.0, SIDE - 70.0, 18.0));
-        cell.addSubview(&image);
-        cell.addSubview(&text);
-        content.addSubview(&cell);
-        let button = click(mtm, frame, name, i);
-        content.addSubview(&button);
-        actions.push((button, sel!(navigate:)));
-        nav.push(NavItem { cell, label: text, icon: image });
+pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSStatusItem) {
+    let snapshot = std::env::var_os("VUPT_SNAPSHOT").is_some();
+    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H)),
+        style,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel.setTitle(ns_string!("Vupt"));
+    panel.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    panel.setTitlebarAppearsTransparent(true);
+    panel.setFloatingPanel(true);
+    panel.setHidesOnDeactivate(false);
+    panel.setMovable(false);
+    for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        if let Some(button) = panel.standardWindowButton(kind) {
+            button.setHidden(true);
+        }
     }
+    panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    let content = panel.contentView().expect("painel sem contentView");
+    let full = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H));
+    if snapshot {
+        // O desfoque não sai na imagem de conferência; fundo liso no lugar.
+        content.addSubview(&boxed(mtm, full, &color(CARBON, 1.0), 0.0));
+    } else {
+        // Desfoque nativo com o Carbon por cima.
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        let blur = NSVisualEffectView::initWithFrame(mtm.alloc(), full);
+        blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        blur.setState(NSVisualEffectState::Active);
+        content.addSubview(&blur);
+        content.addSubview(&boxed(mtm, full, &color(CARBON, 0.82), 0.0));
+    }
+    let mut actions: Vec<(Retained<NSButton>, Sel)> = Vec::new();
 
-    // Páginas.
+    // Esc fecha o painel.
+    let esc = click(mtm, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)), "Fechar", 0);
+    esc.setKeyEquivalent(ns_string!("\u{1b}"));
+    content.addSubview(&esc);
+    actions.push((esc, sel!(hide:)));
+
+    let cfg = config::get();
     let mut pages = Vec::new();
-    let mut cards = Vec::new();
-    let mut rows = Vec::new();
-    let mem_head = label(mtm, "", 15.0, false, CLOUD, rect(H, PAD, 96.0, BAR_W, 20.0));
-    let mem_stats = label(mtm, "", 12.0, false, MUTED, rect(H, PAD, 146.0, BAR_W, 16.0));
-    let bar = boxed(mtm, rect(H, PAD, 126.0, 0.0, 10.0), &color(VOLT, 1.0), 5.0);
-    let st_head = label(mtm, "", 15.0, false, CLOUD, rect(H, PAD, 96.0, BAR_W, 20.0));
-    let st_bar = boxed(mtm, rect(H, PAD, 126.0, 0.0, 10.0), &color(VOLT, 1.0), 5.0);
-    let st_foot = label(mtm, "", 12.0, false, MUTED, rect(H, PAD, 506.0, BAR_W - 200.0, 16.0));
-    let trash_frame = rect(H, PAD + BAR_W - 180.0, 498.0, 180.0, 30.0);
-    let st_trash = pill(mtm, trash_frame, "Mover para a Lixeira", GRAPHITE, MUTED);
-    let st_pager = label(mtm, "", 12.0, false, MUTED, rect(H, PAD + BAR_W - 290.0, 163.0, 110.0, 16.0));
-    st_pager.setAlignment(NSTextAlignment::Right);
+    let mut foots = Vec::new();
+    let mut tiles = Vec::new();
+    let (mut recent, mut toggles, mut win_rows, mut clip_rows, mut set_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut proc_rows = Vec::new();
     let mut st_tabs = Vec::new();
     let mut st_rows = Vec::new();
+    let top = 60.0;
+    let mem_head = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD, top, BAR_W, 18.0));
+    let mem_stats = [
+        label(mtm, "", 12.0, false, MUTED, rect(H, PAD, top + 42.0, BAR_W, 16.0)),
+        label(mtm, "", 12.0, false, MUTED, rect(H, PAD, top + 60.0, BAR_W, 16.0)),
+    ];
+    let bar = boxed(mtm, rect(H, PAD, top + 24.0, 0.0, 8.0), &color(VOLT, 1.0), 4.0);
+    let st_head = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD, top, BAR_W, 18.0));
+    let st_bar = boxed(mtm, rect(H, PAD, top + 24.0, 0.0, 8.0), &color(VOLT, 1.0), 4.0);
+    let st_pager = label(mtm, "", 11.0, false, MUTED, rect(H, PAD + 226.0, 108.0, 82.0, 14.0));
+    st_pager.setAlignment(NSTextAlignment::Right);
+    let trash_frame = rect(H, PAD, 548.0, BAR_W, 36.0);
+    let st_trash = pill(mtm, trash_frame, "Mover para a Lixeira", GRAPHITE, MUTED);
+    let clip_pager = label(mtm, "", 12.0, false, MUTED, rect(H, PAD, 558.0, 200.0, 16.0));
+    let clear_frame = rect(H, W - PAD - 92.0, 14.0, 92.0, 28.0);
+    let clip_clear = pill(mtm, clear_frame, "Limpar", GRAPHITE, CLOUD);
+
     for (i, (name, _)) in SECTIONS.iter().enumerate() {
-        let page = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(SIDE, 0.0), NSSize::new(PAGE_W, H)));
-        if i == 0 {
-            page.addSubview(&label(mtm, "Seu Mac, em fluxo.", 28.0, true, CLOUD, rect(H, PAD, 52.0, BAR_W, 36.0)));
-            page.addSubview(&label(
-                mtm,
-                "Tudo o que você precisa, em um só lugar.",
-                14.0,
-                false,
-                MUTED,
-                rect(H, PAD, 92.0, BAR_W, 20.0),
-            ));
-            let (card_w, card_h) = ((BAR_W - 16.0) / 2.0, 140.0);
-            for n in 0..4 {
-                let section = n + 1;
+        let page = NSView::initWithFrame(mtm.alloc(), full);
+        if i == HOME {
+            page.addSubview(&icon(mtm, include_bytes!("../brand/logos/wordmark-dark.svg"), CLOUD, rect(H, PAD, 14.0, 72.0, 34.0)));
+            let gear = rect(H, W - PAD - 32.0, 15.0, 32.0, 32.0);
+            let cell = boxed(mtm, gear, &color(GRAPHITE, 1.0), 8.0);
+            cell.addSubview(&icon(mtm, SECTIONS[SETTINGS].1, CLOUD, rect(32.0, 8.0, 8.0, 16.0, 16.0)));
+            page.addSubview(&cell);
+            let button = click(mtm, gear, "Ajustes", SETTINGS);
+            page.addSubview(&button);
+            actions.push((button, sel!(navigate:)));
+
+            for (n, section) in TILES.iter().enumerate() {
                 let frame = rect(
                     H,
-                    PAD + (n % 2) as f64 * (card_w + 16.0),
-                    150.0 + (n / 2) as f64 * (card_h + 16.0),
-                    card_w,
-                    card_h,
+                    PAD + (n % 2) as f64 * (TILE_W + 12.0),
+                    62.0 + (n / 2) as f64 * (TILE_H + 12.0),
+                    TILE_W,
+                    TILE_H,
                 );
-                let card = boxed(mtm, frame, &color(GRAPHITE, 1.0), 12.0);
-                card.addSubview(&icon(mtm, SECTIONS[section].1, VOLT, rect(card_h, 20.0, 20.0, 24.0, 24.0)));
-                card.addSubview(&label(mtm, SECTIONS[section].0, 16.0, true, CLOUD, rect(card_h, 20.0, 62.0, card_w - 40.0, 22.0)));
-                let value = label(mtm, "", 13.0, false, MUTED, rect(card_h, 20.0, 90.0, card_w - 40.0, 18.0));
-                card.addSubview(&value);
-                cards.push(value);
-                page.addSubview(&card);
-                let button = click(mtm, frame, SECTIONS[section].0, section);
+                let tile = boxed(mtm, frame, &color(GRAPHITE, 1.0), 14.0);
+                tile.addSubview(&icon(mtm, SECTIONS[*section].1, VOLT, rect(TILE_H, 14.0, 14.0, 20.0, 20.0)));
+                let hint = match *section {
+                    CLIPBOARD if cfg.clipboard_enabled => cfg.clipboard_hotkey.text(),
+                    WINDOWS if cfg.switcher_enabled => cfg.switcher_hotkey.text(),
+                    _ => String::new(),
+                };
+                let hint = label(mtm, &hint, 11.0, false, MUTED, rect(TILE_H, TILE_W - 84.0, 17.0, 70.0, 14.0));
+                hint.setAlignment(NSTextAlignment::Right);
+                tile.addSubview(&hint);
+                tile.addSubview(&label(mtm, SECTIONS[*section].0, 14.0, true, CLOUD, rect(TILE_H, 14.0, 42.0, TILE_W - 28.0, 18.0)));
+                let value = label(mtm, "", 12.0, false, MUTED, rect(TILE_H, 14.0, 62.0, TILE_W - 28.0, 16.0));
+                tile.addSubview(&value);
+                let fill = boxed(mtm, rect(TILE_H, 14.0, 84.0, 0.0, 4.0), &color(VOLT, 1.0), 2.0);
+                if n >= 2 {
+                    tile.addSubview(&boxed(mtm, rect(TILE_H, 14.0, 84.0, TILE_W - 28.0, 4.0), &color(CARBON, 1.0), 2.0));
+                    tile.addSubview(&fill);
+                }
+                page.addSubview(&tile);
+                let button = click(mtm, frame, SECTIONS[*section].0, *section);
                 page.addSubview(&button);
                 actions.push((button, sel!(navigate:)));
+                tiles.push(Tile { value, bar: fill });
+            }
+
+            page.addSubview(&label(mtm, "Copiados há pouco", 12.0, true, MUTED, rect(H, PAD, 290.0, 200.0, 16.0)));
+            let all = rect(H, W - PAD - 80.0, 290.0, 80.0, 16.0);
+            let more = label(mtm, "Ver tudo ›", 12.0, true, VOLT, all);
+            more.setAlignment(NSTextAlignment::Right);
+            page.addSubview(&more);
+            let button = click(mtm, all, "Ver todo o histórico", CLIPBOARD);
+            page.addSubview(&button);
+            actions.push((button, sel!(navigate:)));
+            recent = rows(mtm, &page, 314.0, RECENT, 34.0, 0.0, "Copiar item", sel!(recentCopy:), &mut actions);
+
+            let toggle_w = (BAR_W - 16.0) / 3.0;
+            for (n, (title, state, tag)) in [("Clipboard", "", Q_PAUSE), ("Dock", "", Q_DOCK), ("Encerrar", "Sair do Vupt", Q_QUIT)].iter().enumerate() {
+                let frame = rect(H, PAD + n as f64 * (toggle_w + 8.0), 522.0, toggle_w, 56.0);
+                let cell = boxed(mtm, frame, &color(GRAPHITE, 1.0), 12.0);
+                let main = label(mtm, title, 12.0, true, CLOUD, rect(56.0, 12.0, 11.0, toggle_w - 24.0, 16.0));
+                let side = label(mtm, state, 11.0, false, MUTED, rect(56.0, 12.0, 30.0, toggle_w - 24.0, 14.0));
+                cell.addSubview(&main);
+                cell.addSubview(&side);
+                page.addSubview(&cell);
+                let button = click(mtm, frame, title, *tag);
+                page.addSubview(&button);
+                actions.push((button, sel!(quick:)));
+                if n < 2 {
+                    toggles.push(Row { cell, main, side });
+                }
             }
         } else {
-            page.addSubview(&label(mtm, name, 24.0, true, CLOUD, rect(H, PAD, 52.0, BAR_W, 32.0)));
+            let back = rect(H, PAD, 14.0, 28.0, 28.0);
+            page.addSubview(&pill(mtm, back, "‹", GRAPHITE, CLOUD).0);
+            let button = click(mtm, back, "Voltar", HOME);
+            page.addSubview(&button);
+            actions.push((button, sel!(navigate:)));
+            page.addSubview(&label(mtm, name, 17.0, true, CLOUD, rect(H, PAD + 38.0, 17.0, 190.0, 22.0)));
         }
-        if i == STORAGE {
-            page.addSubview(&st_head);
-            page.addSubview(&boxed(mtm, rect(H, PAD, 126.0, BAR_W, 10.0), &color(GRAPHITE, 1.0), 5.0));
-            page.addSubview(&st_bar);
-            page.addSubview(&st_pager);
+        if i == WINDOWS {
+            win_rows = rows(mtm, &page, top, LIST_ROWS, 34.0, 0.0, "Trazer a janela para a frente", sel!(winFocus:), &mut actions);
+        }
+        if i == CLIPBOARD {
+            page.addSubview(&clip_clear.0);
+            let button = click(mtm, clear_frame, "Limpar o histórico", 0);
+            page.addSubview(&button);
+            actions.push((button, sel!(clipClear:)));
+            clip_rows = rows(mtm, &page, top, LIST_ROWS, 34.0, 16.0, "Copiar item", sel!(clipCopy:), &mut actions);
+            for r in 0..LIST_ROWS {
+                let button = click(mtm, rect(H, W - PAD - 40.0, top + r as f64 * 40.0, 40.0, 34.0), "Apagar item", r);
+                page.addSubview(&button);
+                actions.push((button, sel!(clipDelete:)));
+            }
+            page.addSubview(&clip_pager);
             for (n, text) in ["‹", "›"].iter().enumerate() {
-                let frame = rect(H, PAD + BAR_W - 172.0 + n as f64 * 32.0, 159.0, 24.0, 24.0);
+                let frame = rect(H, W - PAD - 60.0 + n as f64 * 32.0, 554.0, 28.0, 24.0);
                 page.addSubview(&pill(mtm, frame, text, GRAPHITE, CLOUD).0);
                 let button = click(mtm, frame, if n == 0 { "Página anterior" } else { "Próxima página" }, n);
                 page.addSubview(&button);
-                actions.push((button, sel!(page:)));
+                actions.push((button, sel!(clipPage:)));
             }
+        }
+        if i == STORAGE {
+            let scan_frame = rect(H, W - PAD - 92.0, 14.0, 92.0, 28.0);
+            page.addSubview(&pill(mtm, scan_frame, "Analisar", VOLT, CARBON).0);
+            let button = click(mtm, scan_frame, "Analisar", 0);
+            page.addSubview(&button);
+            actions.push((button, sel!(scan:)));
+            page.addSubview(&st_head);
+            page.addSubview(&boxed(mtm, rect(H, PAD, top + 24.0, BAR_W, 8.0), &color(GRAPHITE, 1.0), 4.0));
+            page.addSubview(&st_bar);
             for (m, (text, x, w)) in ST_MODES.iter().enumerate() {
-                let frame = rect(H, PAD + x, 162.0, *w, 18.0);
-                let tab = label(mtm, text, 13.0, true, MUTED, frame);
+                let frame = rect(H, PAD + x, 106.0, *w, 18.0);
+                let tab = label(mtm, text, 12.0, true, MUTED, frame);
                 page.addSubview(&tab);
                 st_tabs.push(tab);
                 let button = click(mtm, frame, text, m);
                 page.addSubview(&button);
                 actions.push((button, sel!(storageMode:)));
             }
-            let scan_frame = rect(H, PAD + BAR_W - 100.0, 156.0, 100.0, 30.0);
-            page.addSubview(&pill(mtm, scan_frame, "Analisar", VOLT, CARBON).0);
-            let button = click(mtm, scan_frame, "Analisar", 0);
-            page.addSubview(&button);
-            actions.push((button, sel!(scan:)));
+            page.addSubview(&st_pager);
+            for (n, text) in ["‹", "›"].iter().enumerate() {
+                let frame = rect(H, PAD + BAR_W - 52.0 + n as f64 * 28.0, 103.0, 24.0, 22.0);
+                page.addSubview(&pill(mtm, frame, text, GRAPHITE, CLOUD).0);
+                let button = click(mtm, frame, if n == 0 { "Página anterior" } else { "Próxima página" }, n);
+                page.addSubview(&button);
+                actions.push((button, sel!(page:)));
+            }
             for r in 0..ST_ROWS {
-                let y = 204.0 + r as f64 * 28.0;
+                let y = 138.0 + r as f64 * 33.0;
                 let mark = boxed(mtm, rect(H, PAD, y + 2.0, 16.0, 16.0), &color(GRAPHITE, 1.0), 4.0);
-                let name = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD + 28.0, y + 1.0, BAR_W - 140.0, 18.0));
+                let name = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD + 26.0, y + 1.0, BAR_W - 104.0, 18.0));
                 name.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-                let size = label(mtm, "", 13.0, false, MUTED, rect(H, PAD + BAR_W - 100.0, y + 1.0, 100.0, 18.0));
+                let size = label(mtm, "", 12.0, false, MUTED, rect(H, PAD + BAR_W - 74.0, y + 2.0, 74.0, 16.0));
                 size.setAlignment(NSTextAlignment::Right);
                 for view in [&*mark as &NSView, &name, &size] {
                     page.addSubview(view);
                 }
-                let button = click(mtm, rect(H, PAD, y, BAR_W, 22.0), "Marcar linha", r);
+                let button = click(mtm, rect(H, PAD, y - 4.0, BAR_W, 28.0), "Marcar linha", r);
                 page.addSubview(&button);
                 actions.push((button, sel!(toggle:)));
                 st_rows.push((mark, name, size));
             }
-            page.addSubview(&st_foot);
             page.addSubview(&st_trash.0);
             let button = click(mtm, trash_frame, "Mover para a Lixeira", 0);
             page.addSubview(&button);
@@ -780,48 +1263,88 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
         }
         if i == MEMORY {
             page.addSubview(&mem_head);
-            page.addSubview(&boxed(mtm, rect(H, PAD, 126.0, BAR_W, 10.0), &color(GRAPHITE, 1.0), 5.0));
+            page.addSubview(&boxed(mtm, rect(H, PAD, top + 24.0, BAR_W, 8.0), &color(GRAPHITE, 1.0), 4.0));
             page.addSubview(&bar);
-            page.addSubview(&mem_stats);
-            page.addSubview(&label(mtm, "Processos que mais usam memória", 13.0, true, CLOUD, rect(H, PAD, 192.0, 300.0, 18.0)));
-            for (text, x) in [("Memória", BAR_W - 170.0), ("CPU", BAR_W - 70.0)] {
-                let head = label(mtm, text, 12.0, false, MUTED, rect(H, PAD + x, 193.0, 70.0, 16.0));
+            page.addSubview(&mem_stats[0]);
+            page.addSubview(&mem_stats[1]);
+            page.addSubview(&label(mtm, "Maiores processos", 12.0, true, MUTED, rect(H, PAD, 156.0, 150.0, 16.0)));
+            for (text, x) in [("Memória", 150.0), ("CPU", 222.0)] {
+                let head = label(mtm, text, 11.0, false, MUTED, rect(H, PAD + x, 157.0, 64.0, 14.0));
                 head.setAlignment(NSTextAlignment::Right);
                 page.addSubview(&head);
             }
             for r in 0..ROWS {
-                let y = 222.0 + r as f64 * 26.0;
-                let name = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD, y, BAR_W - 190.0, 18.0));
-                let mem = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD + BAR_W - 170.0, y, 70.0, 18.0));
-                let cpu = label(mtm, "", 13.0, false, MUTED, rect(H, PAD + BAR_W - 70.0, y, 70.0, 18.0));
+                let y = 182.0 + r as f64 * 30.0;
+                let name = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD, y, 146.0, 18.0));
+                let mem = label(mtm, "", 13.0, false, CLOUD, rect(H, PAD + 150.0, y, 64.0, 18.0));
+                let cpu = label(mtm, "", 12.0, false, MUTED, rect(H, PAD + 222.0, y + 1.0, 64.0, 16.0));
                 mem.setAlignment(NSTextAlignment::Right);
                 cpu.setAlignment(NSTextAlignment::Right);
                 for view in [&name, &mem, &cpu] {
                     page.addSubview(view);
                 }
-                rows.push([name, mem, cpu]);
+                let frame = rect(H, PAD + BAR_W - 70.0, y - 2.0, 70.0, 22.0);
+                let quit = boxed(mtm, frame, &color(GRAPHITE, 1.0), 6.0);
+                let text = label(mtm, "Encerrar", 11.0, true, CLOUD, rect(22.0, 0.0, 4.0, 70.0, 14.0));
+                text.setAlignment(NSTextAlignment::Center);
+                quit.addSubview(&text);
+                quit.setHidden(true);
+                page.addSubview(&quit);
+                let button = click(mtm, frame, "Encerrar o app", r);
+                page.addSubview(&button);
+                actions.push((button, sel!(procQuit:)));
+                proc_rows.push(ProcRow { labels: [name, mem, cpu], quit });
             }
-        } else if !NOTES[i].is_empty() {
-            let note = label(mtm, NOTES[i], 14.0, false, MUTED, rect(H, PAD, 100.0, BAR_W, 120.0));
+        }
+        if i == SETTINGS {
+            set_rows = rows(mtm, &page, top, SETTINGS_ROWS.len(), 42.0, 120.0, "Ajuste", sel!(quick:), &mut actions);
+            for (row, title) in set_rows.iter().zip(SETTINGS_ROWS) {
+                row.main.setStringValue(&NSString::from_str(title));
+            }
+            let note = format!(
+                "{} abre o histórico com busca: ↩ ou clique cola, ⌘1–9 cola direto, ⌘⌫ apaga o item.\n\n{} alterna as janelas: ←/→ navega, M minimiza, W fecha, Q encerra o app.\n\nAtalhos, tamanho do histórico e apps ignorados ficam no config.toml e valem ao reabrir o Vupt.\n\n⌘Q tira o Vupt do Dock; ele continua na barra de menus. Abrir o app de novo devolve o ícone.",
+                cfg.clipboard_hotkey.text(),
+                cfg.switcher_hotkey.text(),
+            );
+            let note = label(mtm, &note, 12.0, false, MUTED, rect(H, PAD, 356.0, BAR_W, 220.0));
             note.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
             page.addSubview(&note);
         }
+        let foot = label(mtm, "", 11.0, false, MUTED, rect(H, PAD, 594.0, BAR_W, 14.0));
+        foot.setAlignment(NSTextAlignment::Center);
+        page.addSubview(&foot);
+        foots.push(foot);
         content.addSubview(&page);
         pages.push(page);
     }
 
     let this = mtm.alloc::<Controller>().set_ivars(Ivars {
-        window,
+        panel,
+        item: item.retain(),
+        menu: menu.retain(),
         pages,
-        nav,
-        cards,
+        foots,
+        tiles,
+        recent,
+        toggles,
+        win_rows,
+        wins: RefCell::new(Vec::new()),
+        clip_rows,
+        clip_offset: Cell::new(0),
+        clip_pager,
+        clip_clear,
+        clear_armed: Cell::new(false),
+        set_rows,
         mem_head,
         mem_stats,
         bar,
-        rows,
+        rows: proc_rows,
+        procs: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
-        current: Cell::new(0),
+        current: Cell::new(HOME),
         total_mem: NSProcessInfo::processInfo().physicalMemory(),
+        closed_at: Cell::new(None),
+        really_quit: Cell::new(false),
         st_head,
         st_bar,
         st_tabs,
@@ -829,7 +1352,6 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
         checked: RefCell::new(Vec::new()),
         offset: Cell::new(0),
         st_pager,
-        st_foot,
         st_trash,
         scan: RefCell::new(Default::default()),
         scanned: Cell::new(false),
@@ -843,19 +1365,35 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication) {
             button.setAction(Some(*action));
         }
     }
-    controller.ivars().window.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    controller.ivars().panel.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     controller.render_storage(None);
-    controller.select(0);
 
-    let open = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            ns_string!("Abrir o Vupt"),
-            Some(sel!(showWindow:)),
-            ns_string!(""),
-        )
+    // O ícone da barra: clique abre o painel, clique direito abre o menu.
+    if let Some(button) = item.button(mtm) {
+        unsafe {
+            button.setTarget(Some(&controller));
+            button.setAction(Some(sel!(statusClicked:)));
+        }
+        button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+    }
+
+    // Menu do app (aparece enquanto ele está no Dock): é ele que dá o ⌘Q.
+    let entry = |title: &NSString, action: Sel, key: &NSString| unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key)
     };
+    let app_menu = NSMenu::new(mtm);
+    app_menu.addItem(&entry(ns_string!("Fechar (continua na barra de menus)"), sel!(terminate:), ns_string!("q")));
+    let quit = entry(ns_string!("Sair do Vupt"), sel!(reallyQuit:), ns_string!("q"));
+    quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    app_menu.addItem(&quit);
+    let holder = NSMenuItem::new(mtm);
+    holder.setSubmenu(Some(&app_menu));
+    let main_menu = NSMenu::new(mtm);
+    main_menu.addItem(&holder);
+    app.setMainMenu(Some(&main_menu));
+
+    let open = entry(ns_string!("Abrir o Vupt"), sel!(statusClicked:), ns_string!(""));
     unsafe { open.setTarget(Some(&controller)) };
     menu.addItem(&open);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -868,12 +1406,12 @@ pub fn show() {
 }
 
 /// Só para conferir o layout sem permissão de gravação de tela:
-/// `VUPT_SNAPSHOT=<pasta> vupt` grava um PNG por seção (e os modos do Armazenamento) e sai.
+/// `VUPT_SNAPSHOT=<pasta> vupt` grava um PNG por página (e os modos do Armazenamento) e sai.
 pub fn snapshot(dir: &str) {
     CONTROLLER.with(|c| {
         let Some(c) = c.get() else { return };
         let ivars = c.ivars();
-        let Some(view) = ivars.window.contentView() else { return };
+        let Some(view) = ivars.panel.contentView() else { return };
         let save = |name: &str| {
             let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(view.bounds()) else { return };
             view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);

@@ -60,3 +60,8 @@ unsafe extern "C-unwind" fn poll(timer: *mut CFRunLoopTimer, _: *mut c_void) {
         (*timer).invalidate();
     }
 }
+
+/// O Vupt já tem a permissão de Acessibilidade?
+pub fn trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}

@@ -40,6 +40,14 @@ impl Store {
         true
     }
 
+    /// Tira um item do histórico.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.items.len() {
+            self.items.remove(index);
+            self.save();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
         self.save();
@@ -90,6 +98,11 @@ mod tests {
         assert_eq!(s.items, ["QUATRO", "três", "um"]);
         assert_eq!(s.search("quat"), [0]);
         assert_eq!(s.search("").len(), 3);
+        s.remove(1);
+        s.remove(9); // fora da lista: nada acontece
+        assert_eq!(s.items, ["QUATRO", "um"]);
+        s.push("três");
+        s.push("QUATRO");
 
         assert_eq!(Store::load(path.clone(), 3).items, s.items); // sobrevive a reinício
         s.clear();

@@ -41,6 +41,29 @@ pub struct Hotkey {
     pub mods: CGEventFlags,
 }
 
+impl Hotkey {
+    /// Como o atalho aparece na tela: "⌘⇧V".
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for (flag, symbol) in [
+            (CGEventFlags::MaskControl, '⌃'),
+            (CGEventFlags::MaskAlternate, '⌥'),
+            (CGEventFlags::MaskShift, '⇧'),
+            (CGEventFlags::MaskCommand, '⌘'),
+        ] {
+            if self.mods.contains(flag) {
+                text.push(symbol);
+            }
+        }
+        let key = KEYS.iter().find(|(_, code)| *code == self.keycode).map_or("?", |(name, _)| name);
+        text + &match key {
+            "tab" => "Tab".to_string(),
+            "space" => "Espaço".to_string(),
+            key => key.to_uppercase(),
+        }
+    }
+}
+
 pub struct Config {
     pub clipboard_enabled: bool,
     pub clipboard_hotkey: Hotkey,
@@ -204,12 +227,54 @@ impl Config {
     }
 }
 
-/// Cria ou remove o LaunchAgent conforme `launch_at_login`. Vale a partir do próximo login.
+fn agent_path() -> PathBuf {
+    home().join("Library/LaunchAgents/com.lacerdamix.vupt.plist")
+}
+
+/// O Vupt está marcado para abrir no login?
+pub fn login_item() -> bool {
+    agent_path().exists()
+}
+
+/// Liga ou desliga o abrir no login agora e grava a escolha no config.toml,
+/// trocando só a linha `launch_at_login` (o resto do arquivo fica como o dono deixou).
+pub fn set_login_item(on: bool) {
+    let path = home().join(".config/vupt/config.toml");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let line = format!("launch_at_login = {on}");
+        let mut found = false;
+        let mut lines: Vec<String> = text
+            .lines()
+            .map(|l| {
+                if l.trim_start().starts_with("launch_at_login") {
+                    found = true;
+                    line.clone()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        if !found {
+            lines.push("[general]".to_string());
+            lines.push(line);
+        }
+        if let Err(e) = std::fs::write(&path, lines.join("\n") + "\n") {
+            eprintln!("vupt: não deu para gravar {}: {e}", path.display());
+        }
+    }
+    write_login_item(on);
+}
+
+pub fn sync_login_item() {
+    write_login_item(get().launch_at_login);
+}
+
+/// Cria ou remove o LaunchAgent. Vale a partir do próximo login.
 /// ponytail: LaunchAgent em vez de SMAppService: funciona com ou sem o .app e não pede
 /// outro crate. O caminho gravado é o do executável atual, então rode a partir de /Applications.
-pub fn sync_login_item() {
-    let path = home().join("Library/LaunchAgents/com.lacerdamix.vupt.plist");
-    if !get().launch_at_login {
+fn write_login_item(on: bool) {
+    let path = agent_path();
+    if !on {
         let _ = std::fs::remove_file(&path);
         return;
     }

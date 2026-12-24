@@ -8,12 +8,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSControl, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSMenu, NSMenuItem, NSPanel, NSPasteboard,
-    NSPasteboardTypeString, NSScrollView, NSSearchField, NSSearchFieldDelegate, NSTableColumn,
-    NSTableView, NSTableViewDataSource, NSTextFieldDelegate, NSTextView,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
-    NSWorkspace,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSButton,
+    NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventModifierFlags, NSFont, NSLineBreakMode, NSMenu, NSMenuItem, NSPanel, NSPasteboard, NSPasteboardTypeString,
+    NSScreen, NSScrollView, NSSearchField, NSSearchFieldDelegate, NSTableColumn, NSTableView, NSTableViewDataSource,
+    NSTextAlignment, NSTextField, NSTextFieldCell, NSTextFieldDelegate, NSTextView, NSWindowCollectionBehavior,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_foundation::{
     kCFRunLoopCommonModes, CFAbsoluteTimeGetCurrent, CFRunLoop, CFRunLoopTimer,
@@ -29,9 +29,12 @@ use crate::store::Store;
 /// Marcas que gerenciadores de senha põem no que não deve ser guardado (nspasteboard.org).
 const SECRET_TYPES: &[&str] = &["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"];
 
-const WIDTH: f64 = 560.0;
-const HEIGHT: f64 = 380.0;
-const SEARCH_AREA: f64 = 48.0;
+const WIDTH: f64 = 640.0;
+const HEIGHT: f64 = 460.0;
+const SEARCH_AREA: f64 = 56.0;
+const FOOT_AREA: f64 = 34.0;
+/// Cabem duas linhas do texto copiado.
+const ROW_H: f64 = 42.0;
 pub const KEY_V: i64 = 9;
 
 thread_local! {
@@ -47,6 +50,8 @@ struct Ivars {
     shown: RefCell<Vec<usize>>,
     change_count: Cell<NSInteger>,
     paused: Cell<bool>,
+    /// "Pausar clipboard" do menu, para a marca acompanhar o painel.
+    pause_item: Retained<NSMenuItem>,
     /// Havia um app ignorado em foco no tick anterior.
     ignored_front: Cell<bool>,
 }
@@ -71,10 +76,11 @@ define_class!(
         fn object_value(
             &self,
             _table: &NSTableView,
-            _column: Option<&NSTableColumn>,
+            column: Option<&NSTableColumn>,
             row: NSInteger,
         ) -> Option<Retained<AnyObject>> {
-            self.preview_at(row)
+            let number = column.is_some_and(|c| &*c.identifier() == ns_string!("atalho"));
+            self.preview_at(row, number)
         }
     }
 
@@ -103,9 +109,21 @@ define_class!(
     }
 
     impl Controller {
-        #[unsafe(method(rowDoubleClicked:))]
-        fn row_double_clicked(&self, _sender: Option<&AnyObject>) {
-            self.paste_selected();
+        /// Um clique na linha já cola.
+        #[unsafe(method(rowClicked:))]
+        fn row_clicked(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().table.clickedRow() >= 0 {
+                self.paste_selected();
+            }
+        }
+
+        /// ⌘1 a ⌘9: cola direto a linha daquele número.
+        #[unsafe(method(quickPaste:))]
+        fn quick_paste(&self, sender: &NSButton) {
+            self.select(sender.tag() - 1);
+            if self.ivars().table.selectedRow() == sender.tag() - 1 {
+                self.paste_selected();
+            }
         }
 
         /// Chamado um instante depois de fechar o painel, já com o foco de volta no app.
@@ -119,23 +137,37 @@ define_class!(
         }
 
         #[unsafe(method(togglePause:))]
-        fn toggle_pause(&self, sender: &NSMenuItem) {
-            let paused = !self.ivars().paused.get();
-            self.ivars().paused.set(paused);
-            sender.setState(if paused { NSControlStateValueOn } else { NSControlStateValueOff });
+        fn toggle_pause(&self, _sender: Option<&AnyObject>) {
+            self.flip_pause();
         }
 
         #[unsafe(method(clearHistory:))]
         fn clear_history(&self, _sender: Option<&AnyObject>) {
-            self.ivars().store.borrow_mut().clear();
-            self.refilter();
+            self.clear();
         }
     }
 );
 
 impl Controller {
-    fn preview_at(&self, row: NSInteger) -> Option<Retained<AnyObject>> {
-        let text = NSString::from_str(&preview(&self.text_at(row)?));
+    fn flip_pause(&self) {
+        let ivars = self.ivars();
+        let paused = !ivars.paused.get();
+        ivars.paused.set(paused);
+        ivars.pause_item.setState(if paused { NSControlStateValueOn } else { NSControlStateValueOff });
+    }
+
+    fn clear(&self) {
+        self.ivars().store.borrow_mut().clear();
+        self.refilter();
+    }
+
+    fn preview_at(&self, row: NSInteger, number: bool) -> Option<Retained<AnyObject>> {
+        let text = match number {
+            true if row < 9 => format!("⌘{}", row + 1),
+            true => String::new(),
+            false => preview(&self.text_at(row)?),
+        };
+        let text = NSString::from_str(&text);
         Some(Retained::into_super(Retained::into_super(text)))
     }
 
@@ -146,6 +178,15 @@ impl Controller {
             self.move_selection(-1);
         } else if command == sel!(insertNewline:) {
             self.paste_selected();
+        } else if command == sel!(deleteToBeginningOfLine:) {
+            // ⌘⌫ apaga o item selecionado do histórico.
+            let row = self.ivars().table.selectedRow();
+            let index = usize::try_from(row).ok().and_then(|row| self.ivars().shown.borrow().get(row).copied());
+            if let Some(index) = index {
+                self.ivars().store.borrow_mut().remove(index);
+                self.refilter();
+                self.select(row.min(self.ivars().shown.borrow().len() as NSInteger - 1));
+            }
         } else if command == sel!(cancelOperation:) {
             self.ivars().panel.orderOut(None);
         } else {
@@ -189,7 +230,26 @@ impl Controller {
         }
         ivars.search.setStringValue(ns_string!(""));
         self.refilter();
-        ivars.panel.center();
+        // No meio da tela onde o mouse está, um pouco acima do centro.
+        let mouse = NSEvent::mouseLocation();
+        let mtm = self.mtm();
+        let screen = NSScreen::screens(mtm)
+            .iter()
+            .find(|screen| {
+                let f = screen.frame();
+                mouse.x >= f.origin.x && mouse.x < f.origin.x + f.size.width && mouse.y >= f.origin.y && mouse.y < f.origin.y + f.size.height
+            })
+            .or_else(|| NSScreen::mainScreen(mtm));
+        match screen {
+            Some(screen) => {
+                let f = screen.visibleFrame();
+                ivars.panel.setFrameOrigin(NSPoint::new(
+                    f.origin.x + (f.size.width - WIDTH) / 2.0,
+                    f.origin.y + (f.size.height - HEIGHT) * 0.6,
+                ));
+            }
+            None => ivars.panel.center(),
+        }
         // Painel não ativável: recebe teclado sem tirar o app atual da frente.
         ivars.panel.makeKeyAndOrderFront(None);
         ivars.panel.makeFirstResponder(Some(&ivars.search));
@@ -199,12 +259,18 @@ impl Controller {
     fn paste_selected(&self) {
         let Some(text) = self.text_at(self.ivars().table.selectedRow()) else { return };
         self.ivars().panel.orderOut(None);
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
-        pasteboard.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString });
-        // O watcher vai ver essa escrita e subir o item para o topo, que é o que queremos.
+        write(&text);
+        // Se o próprio Vupt está na frente (painel principal aberto), devolve o foco ao app
+        // de antes; senão o ⌘V cairia no Vupt.
+        let app = NSApplication::sharedApplication(self.mtm());
+        let delay = if app.isActive() {
+            app.hide(None);
+            0.25f64
+        } else {
+            0.05f64
+        };
         let _: () = unsafe {
-            msg_send![self, performSelector: sel!(sendPaste), withObject: None::<&AnyObject>, afterDelay: 0.05f64]
+            msg_send![self, performSelector: sel!(sendPaste), withObject: None::<&AnyObject>, afterDelay: delay]
         };
     }
 
@@ -240,6 +306,13 @@ impl Controller {
             self.refilter();
         }
     }
+}
+
+/// Põe o texto no pasteboard. O watcher vê essa escrita e sobe o item para o topo do histórico.
+fn write(text: &str) {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
 }
 
 fn is_ignored(bundle_id: &str) -> bool {
@@ -291,30 +364,72 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
         NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
 
+    panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    panel.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.067, 0.067, 0.075, 1.0)));
+
     let search = NSSearchField::initWithFrame(
         mtm.alloc(),
-        NSRect::new(NSPoint::new(12.0, HEIGHT - 38.0), NSSize::new(WIDTH - 24.0, 28.0)),
+        NSRect::new(NSPoint::new(16.0, HEIGHT - 44.0), NSSize::new(WIDTH - 32.0, 30.0)),
     );
-    search.setPlaceholderString(Some(ns_string!("Buscar no histórico")));
+    search.setPlaceholderString(Some(ns_string!("Buscar no que você copiou")));
+    search.setFont(Some(&NSFont::systemFontOfSize(15.0)));
 
-    let table = NSTableView::initWithFrame(mtm.alloc(), frame);
-    let column = NSTableColumn::initWithIdentifier(mtm.alloc(), ns_string!("texto"));
-    column.setWidth(WIDTH - 20.0);
-    column.setEditable(false);
-    table.addTableColumn(&column);
+    let list = NSRect::new(NSPoint::new(8.0, FOOT_AREA), NSSize::new(WIDTH - 16.0, HEIGHT - SEARCH_AREA - FOOT_AREA));
+    let table = NSTableView::initWithFrame(mtm.alloc(), list);
+    for (id, width) in [(ns_string!("texto"), WIDTH - 90.0), (ns_string!("atalho"), 40.0)] {
+        let column = NSTableColumn::initWithIdentifier(mtm.alloc(), id);
+        column.setWidth(width);
+        column.setEditable(false);
+        // SAFETY: a célula padrão de uma coluna de tabela é um NSTextFieldCell.
+        let cell: Retained<NSTextFieldCell> = unsafe { Retained::cast_unchecked(column.dataCell()) };
+        if width > 100.0 {
+            // Até duas linhas do texto, com reticências no fim.
+            cell.setWraps(true);
+            cell.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+            cell.setTruncatesLastVisibleLine(true);
+            cell.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        } else {
+            cell.setAlignment(NSTextAlignment::Right);
+            cell.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        }
+        table.addTableColumn(&column);
+    }
     table.setHeaderView(None);
-    table.setRowHeight(24.0);
+    table.setRowHeight(ROW_H);
+    table.setBackgroundColor(&NSColor::clearColor());
 
-    let scroll = NSScrollView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT - SEARCH_AREA)),
-    );
+    let scroll = NSScrollView::initWithFrame(mtm.alloc(), list);
     scroll.setHasVerticalScroller(true);
+    scroll.setDrawsBackground(false);
     scroll.setDocumentView(Some(&table));
+
+    let foot = NSTextField::labelWithString(
+        ns_string!("↩ ou clique cola   ·   ⌘1–9 cola direto   ·   ⌘⌫ apaga o item   ·   esc fecha"),
+        mtm,
+    );
+    foot.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    foot.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    foot.setAlignment(NSTextAlignment::Center);
+    foot.setFrame(NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(WIDTH - 32.0, 14.0)));
 
     let content = panel.contentView().expect("painel sem contentView");
     content.addSubview(&search);
     content.addSubview(&scroll);
+    content.addSubview(&foot);
+    // Botões sem tamanho, só para dar ⌘1 a ⌘9 ao painel.
+    let quick: Vec<Retained<NSButton>> = (1..=9)
+        .map(|n| {
+            let button = NSButton::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)));
+            button.setKeyEquivalent(&NSString::from_str(&n.to_string()));
+            button.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+            button.setTag(n);
+            content.addSubview(&button);
+            button
+        })
+        .collect();
+    let pause_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), ns_string!("Pausar clipboard"), Some(sel!(togglePause:)), ns_string!(""))
+    };
 
     let this = mtm.alloc::<Controller>().set_ivars(Ivars {
         panel,
@@ -324,6 +439,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
         shown: RefCell::new(Vec::new()),
         change_count: Cell::new(NSPasteboard::generalPasteboard().changeCount()),
         paused: Cell::new(false),
+        pause_item,
         ignored_front: Cell::new(false),
     });
     let controller: Retained<Controller> = unsafe { msg_send![super(this), init] };
@@ -332,12 +448,17 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
     unsafe {
         ivars.table.setDataSource(Some(ProtocolObject::from_ref(&*controller)));
         ivars.table.setTarget(Some(&controller));
-        ivars.table.setDoubleAction(Some(sel!(rowDoubleClicked:)));
+        ivars.table.setAction(Some(sel!(rowClicked:)));
+        ivars.pause_item.setTarget(Some(&controller));
+        for button in &quick {
+            button.setTarget(Some(&controller));
+            button.setAction(Some(sel!(quickPaste:)));
+        }
         ivars.search.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     }
     ivars.panel.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
 
-    menu.addItem(&menu_item(mtm, ns_string!("Pausar clipboard"), sel!(togglePause:), &controller));
+    menu.addItem(&ivars.pause_item);
     menu.addItem(&menu_item(mtm, ns_string!("Limpar histórico"), sel!(clearHistory:), &controller));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -368,6 +489,35 @@ unsafe extern "C-unwind" fn poll(_timer: *mut CFRunLoopTimer, _: *mut c_void) {
 /// Quantos itens há no histórico (0 com o clipboard desligado).
 pub fn count() -> usize {
     CONTROLLER.with(|c| c.get().map_or(0, |c| c.ivars().store.borrow().items.len()))
+}
+
+/// Prévia de `n` itens a partir de `offset`, do mais recente para o mais antigo.
+pub fn recent(offset: usize, n: usize) -> Vec<String> {
+    CONTROLLER.with(|c| {
+        c.get().map_or(Vec::new(), |c| c.ivars().store.borrow().items.iter().skip(offset).take(n).map(|t| preview(t)).collect())
+    })
+}
+
+/// Põe o item de volta no pasteboard, sem colar.
+pub fn copy(index: usize) -> bool {
+    let text = CONTROLLER.with(|c| c.get().and_then(|c| c.ivars().store.borrow().items.get(index).cloned()));
+    text.map(|text| write(&text)).is_some()
+}
+
+pub fn remove(index: usize) {
+    CONTROLLER.with(|c| c.get().map(|c| c.ivars().store.borrow_mut().remove(index)));
+}
+
+pub fn clear() {
+    CONTROLLER.with(|c| c.get().map(|c| c.clear()));
+}
+
+pub fn paused() -> bool {
+    CONTROLLER.with(|c| c.get().is_some_and(|c| c.ivars().paused.get()))
+}
+
+pub fn toggle_pause() {
+    CONTROLLER.with(|c| c.get().map(|c| c.flip_pause()));
 }
 
 /// Abre ou fecha o painel. Chamado pelo event tap, que roda no run loop principal.

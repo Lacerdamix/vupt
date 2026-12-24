@@ -73,11 +73,41 @@ fn ax_set_bool(el: &AnyObject, name: &NSString, value: bool) {
     unsafe { AXUIElementSetAttributeValue(el, name, &NSNumber::new_bool(value)) };
 }
 
-struct Win {
+pub struct Win {
     ax: Retained<AnyObject>,
     app: Retained<NSRunningApplication>,
     label: String,
     minimized: bool,
+}
+
+impl Win {
+    /// "App — título", para listas de texto.
+    pub fn text(&self) -> String {
+        let name = self.app.localizedName().map(|n| n.to_string()).unwrap_or_default();
+        if self.label == name {
+            name
+        } else {
+            format!("{name} — {}", self.label)
+        }
+    }
+
+    /// Traz a janela para a frente, mesmo minimizada ou com o app oculto.
+    pub fn focus(&self) {
+        if self.minimized {
+            ax_set_bool(&self.ax, ns_string!("AXMinimized"), false);
+        }
+        if self.app.isHidden() {
+            self.app.unhide();
+        }
+        unsafe { AXUIElementPerformAction(&self.ax, ns_string!("AXRaise")) };
+        ax_set_bool(&self.ax, ns_string!("AXMain"), true);
+        self.app.activateWithOptions(NSApplicationActivationOptions::empty());
+    }
+}
+
+/// As janelas abertas, da mais recente para a mais antiga. Precisa de Acessibilidade.
+pub fn windows() -> Vec<Win> {
+    list_windows()
 }
 
 struct State {
@@ -250,18 +280,10 @@ impl State {
         self.wins.clear(); // solta os AXUIElement até o próximo uso
     }
 
-    /// Traz a janela escolhida para a frente, mesmo minimizada ou com o app oculto.
     fn focus(&self) {
-        let Some(win) = self.wins.get(self.selected) else { return };
-        if win.minimized {
-            ax_set_bool(&win.ax, ns_string!("AXMinimized"), false);
+        if let Some(win) = self.wins.get(self.selected) {
+            win.focus();
         }
-        if win.app.isHidden() {
-            win.app.unhide();
-        }
-        unsafe { AXUIElementPerformAction(&win.ax, ns_string!("AXRaise")) };
-        ax_set_bool(&win.ax, ns_string!("AXMain"), true);
-        win.app.activateWithOptions(NSApplicationActivationOptions::empty());
     }
 }
 
