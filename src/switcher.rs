@@ -259,7 +259,17 @@ impl State {
             content.addSubview(&cell);
             self.boxes.push(cell);
         }
-        self.panel.center();
+        // center() usa a tela onde o painel já estava; aqui vai para a tela em uso.
+        match NSScreen::mainScreen(mtm) {
+            Some(screen) => {
+                let (v, size) = (screen.visibleFrame(), self.panel.frame().size);
+                self.panel.setFrameOrigin(NSPoint::new(
+                    v.origin.x + (v.size.width - size.width) / 2.0,
+                    v.origin.y + (v.size.height - size.height) / 2.0,
+                ));
+            }
+            None => self.panel.center(),
+        }
         self.highlight();
     }
 

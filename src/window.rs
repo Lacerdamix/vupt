@@ -11,6 +11,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
+    NSEvent, NSScreen,
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor,
     NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSImage, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
@@ -457,16 +458,36 @@ impl Controller {
             ivars.timer.replace(Some(timer));
         }
         // Logo abaixo do ícone da barra de menus, sem sair da tela.
+        // Com mais de uma tela, o ícone "de verdade" mora só em uma delas; nas outras a barra é
+        // cópia. Abre na tela onde está o ponteiro, à mesma distância da borda direita.
+        let mouse = NSEvent::mouseLocation();
+        let screens = NSScreen::screens(mtm);
         let anchor = ivars.item.button(mtm).and_then(|button| button.window());
-        match anchor {
-            Some(anchor) => {
-                let frame = anchor.frame();
-                let mut x = frame.origin.x + frame.size.width / 2.0 - W / 2.0;
-                if let Some(screen) = anchor.screen() {
-                    let visible = screen.visibleFrame();
-                    x = x.min(visible.origin.x + visible.size.width - W - 8.0).max(visible.origin.x + 8.0);
-                }
-                ivars.panel.setFrameOrigin(NSPoint::new(x, frame.origin.y - H - 6.0));
+        let home = anchor.as_ref().and_then(|a| a.screen());
+        let screen = screens
+            .iter()
+            .find(|s| {
+                let f = s.frame();
+                mouse.x >= f.origin.x && mouse.x < f.origin.x + f.size.width && mouse.y >= f.origin.y && mouse.y <= f.origin.y + f.size.height
+            })
+            .or(home.clone())
+            .or_else(|| NSScreen::mainScreen(mtm));
+        match screen {
+            Some(screen) => {
+                let visible = screen.visibleFrame();
+                let right = |s: &NSScreen| s.frame().origin.x + s.frame().size.width;
+                let top = visible.origin.y + visible.size.height;
+                // Logo ao abrir o app o ícone ainda não tem lugar na barra (fica em y = 0):
+                // aí o painel vai para o canto direito, em vez de cair no pé da tela.
+                let icon = anchor.zip(home).map(|(a, home)| (a.frame(), home)).filter(|(f, home)| {
+                    f.origin.y >= home.visibleFrame().origin.y + home.visibleFrame().size.height - 1.0
+                });
+                let x = match icon {
+                    Some((f, home)) => f.origin.x + f.size.width / 2.0 - W / 2.0 + right(&screen) - right(&home),
+                    None => f64::MAX,
+                };
+                let x = x.min(visible.origin.x + visible.size.width - W - 8.0).max(visible.origin.x + 8.0);
+                ivars.panel.setFrameOrigin(NSPoint::new(x, top - H - 6.0));
             }
             None => ivars.panel.center(),
         }
@@ -1052,7 +1073,8 @@ fn rows(
         .collect()
 }
 
-pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSStatusItem) {
+/// Monta o painel inteiro. Só roda na primeira vez que ele é pedido: são ~10 MB de telas.
+fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSStatusItem) -> Retained<Controller> {
     let snapshot = std::env::var_os("VUPT_SNAPSHOT").is_some();
     let style = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -1380,10 +1402,73 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NS
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     controller.render_storage(None);
 
+    controller
+}
+
+
+thread_local! {
+    static STUB: OnceCell<Retained<Stub>> = const { OnceCell::new() };
+}
+
+struct StubIvars {
+    item: Retained<NSStatusItem>,
+    menu: Retained<NSMenu>,
+}
+
+define_class!(
+    // SAFETY: NSObject não tem exigências de subclasse e Stub não implementa Drop.
+    /// Fica no lugar do painel até ele ser pedido: recebe o clique no ícone e a reabertura
+    /// do app, monta o painel e repassa.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "VuptStub"]
+    #[ivars = StubIvars]
+    struct Stub;
+
+    unsafe impl NSObjectProtocol for Stub {}
+
+    unsafe impl NSApplicationDelegate for Stub {
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, app: &NSApplication, visible: bool) -> bool {
+            unsafe { msg_send![&*controller(), applicationShouldHandleReopen: app, hasVisibleWindows: visible] }
+        }
+    }
+
+    impl Stub {
+        #[unsafe(method(statusClicked:))]
+        fn status_clicked(&self, sender: Option<&AnyObject>) {
+            let _: () = unsafe { msg_send![&*controller(), statusClicked: sender] };
+        }
+
+        /// "Sair do Vupt" antes de o painel existir: nada a fechar, só sai.
+        #[unsafe(method(reallyQuit:))]
+        fn really_quit(&self, _sender: Option<&AnyObject>) {
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+    }
+);
+
+/// O painel, montado na primeira vez que alguém precisa dele.
+fn controller() -> Retained<Controller> {
+    CONTROLLER.with(|c| {
+        c.get_or_init(|| {
+            let stub = STUB.with(|s| s.get().expect("window::init roda antes").clone());
+            let mtm = stub.mtm();
+            build(mtm, &stub.ivars().menu, &NSApplication::sharedApplication(mtm), &stub.ivars().item)
+        })
+        .clone()
+    })
+}
+
+pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSStatusItem) {
+    let this = mtm.alloc::<Stub>().set_ivars(StubIvars { item: item.retain(), menu: menu.retain() });
+    let stub: Retained<Stub> = unsafe { msg_send![super(this), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*stub)));
+
     // O ícone da barra: clique abre o painel, clique direito abre o menu.
     if let Some(button) = item.button(mtm) {
         unsafe {
-            button.setTarget(Some(&controller));
+            button.setTarget(Some(&stub));
             button.setAction(Some(sel!(statusClicked:)));
         }
         button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
@@ -1405,22 +1490,22 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NS
     app.setMainMenu(Some(&main_menu));
 
     let open = entry(ns_string!("Abrir o Vupt"), sel!(statusClicked:), ns_string!(""));
-    unsafe { open.setTarget(Some(&controller)) };
+    unsafe { open.setTarget(Some(&stub)) };
     menu.addItem(&open);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    CONTROLLER.with(|c| c.set(controller).ok());
+    STUB.with(|s| s.set(stub).ok());
 }
 
 pub fn show() {
-    CONTROLLER.with(|c| c.get().map(|c| c.show()));
+    controller().show();
 }
 
 /// Só para conferir o layout sem permissão de gravação de tela:
 /// `VUPT_SNAPSHOT=<pasta> vupt` grava um PNG por página (e os modos do Armazenamento) e sai.
 pub fn snapshot(dir: &str) {
-    CONTROLLER.with(|c| {
-        let Some(c) = c.get() else { return };
+    {
+        let c = &controller();
         let ivars = c.ivars();
         let Some(view) = ivars.panel.contentView() else { return };
         let save = |name: &str| {
@@ -1471,5 +1556,5 @@ pub fn snapshot(dir: &str) {
             c.open_app(0);
             save("detalhe");
         }
-    });
+    }
 }
