@@ -264,17 +264,23 @@ define_class!(
         /// Recentes da tela inicial: copia o item, pronto para colar.
         #[unsafe(method(recentCopy:))]
         fn recent_copy(&self, sender: &NSButton) {
-            self.copy(sender.tag() as usize, HOME);
+            self.copy(&self.ivars().recent, 0, sender.tag() as usize, HOME);
         }
 
         #[unsafe(method(clipCopy:))]
         fn clip_copy(&self, sender: &NSButton) {
-            self.copy(self.ivars().clip_offset.get() + sender.tag() as usize, CLIPBOARD);
+            let ivars = self.ivars();
+            self.copy(&ivars.clip_rows, ivars.clip_offset.get(), sender.tag() as usize, CLIPBOARD);
         }
 
         #[unsafe(method(clipDelete:))]
         fn clip_delete(&self, sender: &NSButton) {
-            clipboard::remove(self.ivars().clip_offset.get() + sender.tag() as usize);
+            let ivars = self.ivars();
+            let row = sender.tag() as usize;
+            let Some(shown) = ivars.clip_rows.get(row).map(|r| r.main.stringValue().to_string()) else { return };
+            if !clipboard::remove(ivars.clip_offset.get() + row, &shown) {
+                self.say(CLIPBOARD, "A lista mudou. Confira e clique de novo.");
+            }
             self.draw_clips();
         }
 
@@ -548,9 +554,14 @@ impl Controller {
         }
     }
 
-    fn copy(&self, index: usize, page: usize) {
-        if clipboard::copy(index) {
+    /// Copia o item da linha `row`, se ela ainda mostra o que está no histórico.
+    fn copy(&self, rows: &[Row], offset: usize, row: usize, page: usize) {
+        let Some(shown) = rows.get(row).map(|r| r.main.stringValue().to_string()) else { return };
+        if clipboard::copy(offset + row, &shown) {
             self.say(page, "Copiado. É só colar com ⌘V.");
+        } else {
+            self.say(page, "A lista mudou. Confira e clique de novo.");
+            self.refresh();
         }
     }
 
@@ -1419,7 +1430,13 @@ pub fn snapshot(dir: &str) {
                 rep.representationUsingType_properties(objc2_app_kit::NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())
             };
             if let Some(png) = png {
-                png.writeToFile_atomically(&NSString::from_str(&format!("{dir}/vupt-{name}.png")), true);
+                // As imagens mostram o histórico e os títulos de janela de verdade: só o dono lê.
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(format!("{dir}/vupt-{name}.png"));
+                if let Ok(mut file) = file {
+                    let _ = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+                    let _ = file.write_all(&png.to_vec());
+                }
             }
         };
         // Caches e apps de verdade; sem varrer Documentos etc.

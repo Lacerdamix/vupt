@@ -499,13 +499,35 @@ pub fn recent(offset: usize, n: usize) -> Vec<String> {
 }
 
 /// Põe o item de volta no pasteboard, sem colar.
-pub fn copy(index: usize) -> bool {
-    let text = CONTROLLER.with(|c| c.get().and_then(|c| c.ivars().store.borrow().items.get(index).cloned()));
+/// `shown` é o texto que a linha clicada mostrava: se o histórico andou desde que a lista foi
+/// desenhada (uma cópia nova empurra tudo), o índice aponta para outro item e nada é feito.
+/// ponytail: confere pela prévia (200 caracteres); id por item se isso um dia confundir dois.
+fn still_at(store: &Store, index: usize, shown: &str) -> bool {
+    store.items.get(index).is_some_and(|text| preview(text) == shown)
+}
+
+/// Põe o item de volta no pasteboard, sem colar. `false` se a lista estava desatualizada.
+pub fn copy(index: usize, shown: &str) -> bool {
+    let text = CONTROLLER.with(|c| {
+        let c = c.get()?;
+        let store = c.ivars().store.borrow();
+        still_at(&store, index, shown).then(|| store.items[index].clone())
+    });
     text.map(|text| write(&text)).is_some()
 }
 
-pub fn remove(index: usize) {
-    CONTROLLER.with(|c| c.get().map(|c| c.ivars().store.borrow_mut().remove(index)));
+/// Apaga o item. `false` se a lista estava desatualizada.
+pub fn remove(index: usize, shown: &str) -> bool {
+    CONTROLLER.with(|c| {
+        c.get().is_some_and(|c| {
+            let mut store = c.ivars().store.borrow_mut();
+            let ok = still_at(&store, index, shown);
+            if ok {
+                store.remove(index);
+            }
+            ok
+        })
+    })
 }
 
 pub fn clear() {
@@ -527,6 +549,21 @@ pub fn toggle() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn linha_desatualizada_nao_aponta_para_outro_item() {
+        let path = std::env::temp_dir().join(format!("vupt-still-{}", std::process::id()));
+        let mut store = Store::load(path.clone(), 10);
+        store.push("senha antiga");
+        let shown = preview("senha antiga");
+        assert!(still_at(&store, 0, &shown));
+        store.push("copiado depois");
+        assert!(!still_at(&store, 0, &shown));
+        assert!(!still_at(&store, 9, &shown));
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn preview_em_uma_linha_e_cortado() {
         assert_eq!(super::preview("  a\n\tb  c "), "a b c");
