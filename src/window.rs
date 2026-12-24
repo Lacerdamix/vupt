@@ -1432,10 +1432,17 @@ pub fn snapshot(dir: &str) {
             if let Some(png) = png {
                 // As imagens mostram o histórico e os títulos de janela de verdade: só o dono lê.
                 use std::{io::Write, os::unix::fs::OpenOptionsExt};
-                let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(format!("{dir}/vupt-{name}.png"));
-                if let Ok(mut file) = file {
-                    let _ = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-                    let _ = file.write_all(&png.to_vec());
+                // create_new (O_EXCL) nunca escreve em arquivo que já existe nem segue link
+                // simbólico: apaga o nome antigo e cria do zero; se algo falhar, não grava.
+                let path = format!("{dir}/vupt-{name}.png");
+                let _ = std::fs::remove_file(&path);
+                match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                    Ok(mut file) => {
+                        if file.write_all(&png.to_vec()).is_err() {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                    Err(e) => eprintln!("vupt: não gravei {path}: {e}"),
                 }
             }
         };
