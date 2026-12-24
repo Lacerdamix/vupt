@@ -1060,7 +1060,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NS
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H)),
         style,
         NSBackingStoreType::Buffered,
-        false,
+        !snapshot, // só cria a superfície de vídeo quando a janela aparece (a conferência desenha sem mostrar)
     );
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setTitle(ns_string!("Vupt"));
@@ -1465,14 +1465,10 @@ pub fn snapshot(dir: &str) {
         ivars.mode.set(APPS);
         c.render_storage(None);
         save("apps");
-        // O detalhe do app que mais deixou restos, para ver a lista cheia.
-        let count = ivars.scan.borrow()[APPS].len();
-        let best = (0..count).max_by_key(|i| {
-            c.open_app(*i);
-            ivars.scan.borrow()[DETAIL].len()
-        });
-        if let Some(best) = best {
-            c.open_app(best);
+        // ponytail: detalhe só do primeiro app; procurar o que mais deixou restos mede
+        // pastas enormes e leva minutos.
+        if !ivars.scan.borrow()[APPS].is_empty() {
+            c.open_app(0);
             save("detalhe");
         }
     });

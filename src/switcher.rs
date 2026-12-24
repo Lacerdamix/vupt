@@ -206,7 +206,7 @@ fn make_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(CELL_W, CELL_H)),
         style,
         NSBackingStoreType::Buffered,
-        false,
+        true, // só cria a superfície de vídeo quando a janela aparece
     );
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setFloatingPanel(true);

@@ -12,13 +12,16 @@ mod window;
 
 use objc2::{sel, AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+    NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSStatusBar,
     NSVariableStatusItemLength,
 };
-use objc2_foundation::{ns_string, NSData, NSSize};
+use objc2_foundation::{ns_string, NSBundle, NSData, NSSize};
 
 fn main() {
     let mtm = MainThreadMarker::new().expect("precisa rodar na thread principal");
+    if already_running() {
+        return;
+    }
     let app = NSApplication::sharedApplication(mtm);
     // Aberto pela pessoa, fica no Dock até ela fechar (⌘Q); no login (--background), só na
     // barra de menus. Quem decide o que o ⌘Q faz é o window.rs.
@@ -84,4 +87,13 @@ fn main() {
     }
 
     app.run();
+}
+
+/// O item de início de sessão e a reabertura de apps do macOS podem subir o Vupt duas vezes:
+/// dois ícones, o dobro de memória e cada cópia gravando o clipboard. Fica a de menor pid.
+/// Fora do .app (testes, imagens de conferência) não há identificador e nada é checado.
+fn already_running() -> bool {
+    let Some(id) = NSBundle::mainBundle().bundleIdentifier() else { return false };
+    let me = std::process::id() as i32;
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&id).iter().any(|other| other.processIdentifier() < me)
 }
