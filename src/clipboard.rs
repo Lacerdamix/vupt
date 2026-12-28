@@ -22,7 +22,7 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
 use objc2_foundation::{
-    ns_string, NSArray, NSData, NSDictionary, NSIndexSet, NSInteger, NSNotification, NSPoint, NSRect, NSSize, NSString,
+    ns_string, NSArray, NSData, NSDictionary, NSIndexSet, NSInteger, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString,
     NSURL,
 };
 
@@ -388,6 +388,10 @@ fn read(pasteboard: &NSPasteboard) -> Option<Copied> {
             if tiff.len() > 4 * store::MAX_IMAGE_BYTES {
                 return None; // nem tenta converter: travaria o app por nada
             }
+            let (width, height, depth) = image_size(&tiff)?;
+            if !store::fits_decoded(width, height, depth) {
+                return None;
+            }
             unsafe {
                 NSBitmapImageRep::imageRepWithData(&tiff)?
                     .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
@@ -395,6 +399,24 @@ fn read(pasteboard: &NSPasteboard) -> Option<Copied> {
         })
         .filter(|png| png.len() <= store::MAX_IMAGE_BYTES)
         .map(Copied::Image)
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+extern "C" {
+    fn CGImageSourceCreateWithData(data: *const NSData, options: *const c_void) -> *mut AnyObject;
+    fn CGImageSourceCopyPropertiesAtIndex(source: *mut AnyObject, index: usize, options: *const c_void) -> *mut NSDictionary<NSString, AnyObject>;
+}
+
+/// Largura, altura e bits por canal, lidos do cabeçalho: a imagem não é aberta.
+fn image_size(data: &NSData) -> Option<(u64, u64, u64)> {
+    // SAFETY: NSData e NSDictionary são os mesmos objetos que CFData e CFDictionary; as duas
+    // funções devolvem uma referência nossa (Create/Copy) ou nulo, e `from_raw` a assume.
+    let props = unsafe {
+        let source = Retained::from_raw(CGImageSourceCreateWithData(data, std::ptr::null()))?;
+        Retained::from_raw(CGImageSourceCopyPropertiesAtIndex(Retained::as_ptr(&source).cast_mut(), 0, std::ptr::null()))?
+    };
+    let number = |key: &NSString| props.objectForKey(key)?.downcast_ref::<NSNumber>().map(|n| n.as_u64());
+    Some((number(ns_string!("PixelWidth"))?, number(ns_string!("PixelHeight"))?, number(ns_string!("Depth"))?))
 }
 
 /// Miniatura para a lista, feita pelo `sips` do sistema, fora da thread principal.
@@ -709,24 +731,22 @@ pub fn snapshot_view() -> Option<Retained<NSView>> {
     })
 }
 
-/// Prévia de `n` itens a partir de `offset`: os fixados, depois do mais recente para o mais antigo.
-pub fn recent(offset: usize, n: usize) -> Vec<String> {
+/// Identidade e prévia de `n` itens a partir de `offset`: os fixados, depois do mais recente para o mais antigo.
+pub fn recent(offset: usize, n: usize) -> Vec<(u64, String)> {
     CONTROLLER.with(|c| {
-        c.get().map_or(Vec::new(), |c| c.ivars().store.borrow().items.iter().skip(offset).take(n).map(|t| preview(t)).collect())
+        c.get().map_or(Vec::new(), |c| c.ivars().store.borrow().items.iter().skip(offset).take(n).map(|t| (store::id(t), preview(t))).collect())
     })
 }
 
-/// Põe o item de volta no pasteboard, sem colar.
-/// `shown` é o texto que a linha clicada mostrava: se o histórico andou desde que a lista foi
+/// `shown` é a identidade do item que a linha clicada mostrava: se o histórico andou desde que a lista foi
 /// desenhada (uma cópia nova empurra tudo), o índice aponta para outro item e nada é feito.
-/// ponytail: confere pela prévia (200 caracteres); id por item se isso um dia confundir dois.
-fn still_at(store: &Store, index: usize, shown: &str) -> bool {
-    store.items.get(index).is_some_and(|text| preview(text) == shown)
+fn still_at(store: &Store, index: usize, shown: u64) -> bool {
+    store.items.get(index).is_some_and(|item| store::id(item) == shown)
 }
 
 /// Põe o item de volta no pasteboard, sem colar. `false` se a lista estava desatualizada
 /// ou se a imagem ou o arquivo não existe mais.
-pub fn copy(index: usize, shown: &str) -> bool {
+pub fn copy(index: usize, shown: u64) -> bool {
     CONTROLLER.with(|c| {
         c.get().is_some_and(|c| {
             let store = c.ivars().store.borrow();
@@ -735,7 +755,7 @@ pub fn copy(index: usize, shown: &str) -> bool {
     })
 }
 
-fn change(index: usize, shown: &str, act: fn(&mut Store, usize)) -> bool {
+fn change(index: usize, shown: u64, act: fn(&mut Store, usize)) -> bool {
     CONTROLLER.with(|c| {
         c.get().is_some_and(|c| {
             let mut store = c.ivars().store.borrow_mut();
@@ -749,12 +769,12 @@ fn change(index: usize, shown: &str, act: fn(&mut Store, usize)) -> bool {
 }
 
 /// Apaga o item. `false` se a lista estava desatualizada.
-pub fn remove(index: usize, shown: &str) -> bool {
+pub fn remove(index: usize, shown: u64) -> bool {
     change(index, shown, Store::remove)
 }
 
 /// Fixa o item, ou solta se já estava fixado. `false` se a lista estava desatualizada.
-pub fn pin(index: usize, shown: &str) -> bool {
+pub fn pin(index: usize, shown: u64) -> bool {
     change(index, shown, Store::toggle_pin)
 }
 
@@ -775,7 +795,7 @@ pub fn paste_plain() {
 }
 
 /// Cola o item `index`, se ele ainda for o que a lista mostrava.
-pub fn paste_item(index: usize, shown: &str) {
+pub fn paste_item(index: usize, shown: u64) {
     if copy(index, shown) {
         CONTROLLER.with(|c| c.get().map(|c| c.paste_soon()));
     } else {
@@ -797,12 +817,24 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vupt-still-{}", std::process::id()));
         let mut store = Store::load(path.clone(), 10);
         store.push("senha antiga");
-        let shown = preview("senha antiga");
-        assert!(still_at(&store, 0, &shown));
+        let shown = store::id("senha antiga");
+        assert!(still_at(&store, 0, shown));
         store.push("copiado depois");
-        assert!(!still_at(&store, 0, &shown));
-        assert!(!still_at(&store, 9, &shown));
+        assert!(!still_at(&store, 0, shown));
+        assert!(!still_at(&store, 9, shown));
+        // Mesma prévia, itens diferentes: nomes iguais em pastas diferentes.
+        let (a, b) = ("\u{1f}/a/nota.pdf", "\u{1f}/b/nota.pdf");
+        store.push(a);
+        assert!(preview(a) == preview(b) && !still_at(&store, 0, store::id(b)));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn tamanho_da_imagem_sem_abrir() {
+        let png = NSData::with_bytes(include_bytes!("../brand/icons/png/vupt-1024.png"));
+        let tiff = NSBitmapImageRep::imageRepWithData(&png).unwrap().TIFFRepresentation().unwrap();
+        assert_eq!(image_size(&tiff), Some((1024, 1024, 8)));
+        assert_eq!(image_size(&NSData::with_bytes(b"nada")), None);
     }
 
     #[test]

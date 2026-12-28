@@ -38,8 +38,8 @@ enum Act {
     Window(Win),
     App(PathBuf),
     Snippet(String),
-    /// Posição no histórico e o texto que a linha mostrava.
-    Clip(usize, String),
+    /// Posição no histórico e a identidade do item que a linha mostrava.
+    Clip(usize, u64),
     Quit(Retained<NSRunningApplication>),
 }
 
@@ -192,7 +192,7 @@ fn entries() -> Vec<Entry> {
         }
     }
     let clips = clipboard::recent(0, clipboard::count());
-    out.extend(clips.into_iter().enumerate().map(|(i, text)| Entry::new(text.clone(), "Colar", Act::Clip(i, text))));
+    out.extend(clips.into_iter().enumerate().map(|(i, (id, text))| Entry::new(text, "Colar", Act::Clip(i, id))));
     out
 }
 
@@ -383,7 +383,7 @@ impl Controller {
             Act::Window(win) => win.focus(),
             Act::App(path) => open_path(&path),
             Act::Snippet(text) => self.paste(&text),
-            Act::Clip(index, text) => clipboard::paste_item(index, &text),
+            Act::Clip(index, id) => clipboard::paste_item(index, id),
             // Pedido normal de sair: o app ainda pode perguntar se salva.
             Act::Quit(app) => {
                 app.terminate();

@@ -207,7 +207,7 @@ fn plist_label(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
         .and_then(from_xml)
-        .or_else(|| Some(run("plutil", &["-extract", "Label", "raw", "-o", "-", path.to_str()?])?.trim().to_string()))
+        .or_else(|| Some(run("/usr/bin/plutil", &["-extract", "Label", "raw", "-o", "-", path.to_str()?])?.trim().to_string()))
 }
 
 fn list_agents(dirs: &[PathBuf], off: &[String]) -> Vec<Agent> {
@@ -237,7 +237,7 @@ fn launchd_domain(home: &Path) -> Option<String> {
 /// senha de admin; os apps de "Abrir ao iniciar sessão" vêm de `login_apps`.
 pub fn agents(home: &Path) -> Vec<Agent> {
     let off = launchd_domain(home)
-        .and_then(|domain| run("launchctl", &["print-disabled", &domain]))
+        .and_then(|domain| run("/bin/launchctl", &["print-disabled", &domain]))
         .map(|out| parse_disabled(&out))
         .unwrap_or_default();
     list_agents(&[home.join("Library/LaunchAgents"), PathBuf::from("/Library/LaunchAgents")], &off)
@@ -246,7 +246,7 @@ pub fn agents(home: &Path) -> Vec<Agent> {
 /// Liga ou desliga pelo launchd: nada é apagado, e vale a partir do próximo login.
 pub fn set_agent(home: &Path, label: &str, on: bool) -> bool {
     let Some(domain) = launchd_domain(home) else { return false };
-    Command::new("launchctl")
+    Command::new("/bin/launchctl")
         .args([if on { "enable" } else { "disable" }, &format!("{domain}/{label}")])
         .status()
         .is_ok_and(|status| status.success())

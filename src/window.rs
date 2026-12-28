@@ -735,8 +735,8 @@ impl Controller {
 
     /// Copia o item da linha `row`, se ela ainda mostra o que está no histórico.
     fn copy(&self, rows: &[Row], offset: usize, row: usize, page: usize) {
-        let Some(shown) = rows.get(row).map(|r| r.main.stringValue().to_string()) else { return };
-        if clipboard::copy(offset + row, &shown) {
+        let Some(shown) = rows.get(row).map(|r| r.main.tag() as u64) else { return };
+        if clipboard::copy(offset + row, shown) {
             self.say(page, "Copiado. É só colar com ⌘V.");
         } else {
             self.say(page, "Não deu: a lista mudou ou o arquivo saiu do lugar. Confira e clique de novo.");
@@ -745,10 +745,10 @@ impl Controller {
     }
 
     /// Apaga ou fixa o item da linha, conferindo antes se a linha ainda mostra o mesmo item.
-    fn clip_change(&self, row: usize, act: fn(usize, &str) -> bool) {
+    fn clip_change(&self, row: usize, act: fn(usize, u64) -> bool) {
         let ivars = self.ivars();
-        let Some(shown) = ivars.clip_rows.get(row).map(|r| r.main.stringValue().to_string()) else { return };
-        if !act(ivars.clip_offset.get() + row, &shown) {
+        let Some(shown) = ivars.clip_rows.get(row).map(|r| r.main.tag() as u64) else { return };
+        if !act(ivars.clip_offset.get() + row, shown) {
             self.say(CLIPBOARD, "A lista mudou. Confira e clique de novo.");
         }
         self.draw_clips();
@@ -812,7 +812,7 @@ impl Controller {
             offset = count.saturating_sub(1) / LIST_ROWS * LIST_ROWS;
             ivars.clip_offset.set(offset);
         }
-        fill(&ivars.clip_rows, &clipboard::recent(offset, LIST_ROWS), "×");
+        fill_clips(&ivars.clip_rows, clipboard::recent(offset, LIST_ROWS), "×");
         for (i, pin) in ivars.clip_pins.iter().enumerate() {
             let pinned = offset + i < clipboard::pinned();
             pin.setStringValue(if pinned { ns_string!("fixo") } else { ns_string!("fixar") });
@@ -1122,9 +1122,9 @@ impl Controller {
             }
             let mut recent = clipboard::recent(clipboard::pinned(), RECENT);
             if recent.is_empty() {
-                recent.push("Copie algo e ele aparece aqui.".to_string());
+                recent.push((0, "Copie algo e ele aparece aqui.".to_string()));
             }
-            fill(&ivars.recent, &recent, "");
+            fill_clips(&ivars.recent, recent, "");
         }
         if current == CLIPBOARD {
             self.draw_clips();
@@ -1174,6 +1174,15 @@ impl Controller {
             }
             ivars.procs.replace(procs);
         }
+    }
+}
+
+/// Como `fill`, guardando no `tag` do texto a identidade do item: é por ela que o clique confere.
+fn fill_clips(rows: &[Row], clips: Vec<(u64, String)>, side: &str) {
+    let (ids, texts): (Vec<u64>, Vec<String>) = clips.into_iter().unzip();
+    fill(rows, &texts, side);
+    for (row, id) in rows.iter().zip(ids) {
+        row.main.setTag(id as isize);
     }
 }
 

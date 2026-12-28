@@ -12,6 +12,21 @@ const MAX_ITEM_BYTES: usize = 1 << 20;
 /// ponytail: imagem acima disto não entra, e só as 20 mais recentes ficam (as fixadas não
 /// contam): no pior caso ~320 MB em disco. Orçamento em bytes se isso um dia apertar.
 pub const MAX_IMAGE_BYTES: usize = 16 << 20;
+/// Teto da imagem aberta na memória: um arquivo pequeno pode declarar um tamanho absurdo.
+const MAX_DECODED_BYTES: u64 = 256 << 20;
+
+/// Se a imagem cabe no teto depois de aberta, contando 4 canais de `depth` bits.
+pub fn fits_decoded(width: u64, height: u64, depth: u64) -> bool {
+    let bytes = width.checked_mul(height).and_then(|px| px.checked_mul(4)).and_then(|n| n.checked_mul(depth.max(8)));
+    width > 0 && height > 0 && bytes.is_some_and(|bits| bits / 8 <= MAX_DECODED_BYTES)
+}
+
+/// Identidade de um item, para conferir se uma linha ainda aponta para ele.
+pub fn id(item: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    item.hash(&mut hasher);
+    hasher.finish()
+}
 const MAX_IMAGES: usize = 20;
 
 // Caracteres de controle que abrem o que não é texto puro. Texto copiado nunca começa com
@@ -166,11 +181,14 @@ impl Store {
     /// ponytail: nome pelo hash de 64 bits do conteúdo; duas imagens colidirem é improvável
     /// em um histórico de centenas.
     pub fn save_image(&self, png: &[u8]) -> Option<String> {
-        if png.len() > MAX_IMAGE_BYTES || png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if png.len() > MAX_IMAGE_BYTES || png.len() < 25 || &png[12..16] != b"IHDR" || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return None;
         }
         // Largura e altura estão sempre no mesmo lugar do cabeçalho (bloco IHDR).
         let size = |at: usize| u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]);
+        if !fits_decoded(size(16).into(), size(20).into(), png[24].into()) {
+            return None;
+        }
         let mut hasher = DefaultHasher::new();
         png.hash(&mut hasher);
         let name = format!("{:016x}", hasher.finish());
@@ -282,7 +300,11 @@ mod tests {
         assert_eq!(text("\0\u{1f}\0\u{1d}/etc/passwd"), "/etc/passwd"); // nem escondendo a marca atrás de um NUL
 
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend([0, 0, 4, 0, 0, 0, 3, 0]); // 1024×768
+        png.extend([0, 0, 4, 0, 0, 0, 3, 0, 8]); // 1024×768, 8 bits
+        let mut bomb = png.clone();
+        bomb[16..24].fill(0xff); // poucos bytes que abririam em exabytes
+        assert!(s.save_image(&bomb).is_none());
+        assert!(fits_decoded(6016, 3384, 16) && !fits_decoded(30_000, 30_000, 8) && !fits_decoded(0, 9, 8));
         let image = s.save_image(&png).unwrap();
         assert_eq!(label(&image), "Imagem 1024×768");
         let Kind::Image(name) = kind(&image) else { panic!("não é imagem") };
