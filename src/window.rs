@@ -21,7 +21,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, NSBundle, NSData, NSFileManager, NSFileSystemFreeSize, NSFileSystemSize, NSHomeDirectory,
-    NSNotification, NSNumber, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSNotification, NSNumber, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer, NSURL, NSUserDefaults,
 };
 
 use crate::{clipboard, config, hotkeys, palette, permissions, switcher, sys};
@@ -224,7 +224,7 @@ define_class!(
         /// Abrir o app de novo (Finder, Apps, Spotlight, Dock) devolve o ícone ao Dock e mostra o painel.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, app: &NSApplication, _visible: bool) -> bool {
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            set_dock(app, true);
             self.show();
             true
         }
@@ -233,12 +233,11 @@ define_class!(
         /// Sai de verdade por "Sair do Vupt" ou quando o sistema está encerrando a sessão.
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, app: &NSApplication) -> NSApplicationTerminateReply {
-            let in_dock = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
-            if self.ivars().really_quit.get() || !in_dock || system_is_quitting() {
+            if self.ivars().really_quit.get() || system_is_quitting() {
                 return NSApplicationTerminateReply::TerminateNow;
             }
             self.hide();
-            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            set_dock(app, false);
             NSApplicationTerminateReply::TerminateCancel
         }
     }
@@ -603,11 +602,7 @@ impl Controller {
             ))),
             Q_DOCK => {
                 let on = app.activationPolicy() != NSApplicationActivationPolicy::Regular;
-                app.setActivationPolicy(if on {
-                    NSApplicationActivationPolicy::Regular
-                } else {
-                    NSApplicationActivationPolicy::Accessory
-                });
+                set_dock(&app, on);
             }
             Q_PAUSE => clipboard::toggle_pause(),
             Q_LOGIN_APPS => {
@@ -1753,6 +1748,12 @@ define_class!(
         fn reopen(&self, app: &NSApplication, visible: bool) -> bool {
             unsafe { msg_send![&*controller(), applicationShouldHandleReopen: app, hasVisibleWindows: visible] }
         }
+
+        /// Sem isto, ⌘Q antes de o painel existir encerraria o Vupt de verdade.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, app: &NSApplication) -> NSApplicationTerminateReply {
+            unsafe { msg_send![&*controller(), applicationShouldTerminate: app] }
+        }
     }
 
     impl Stub {
@@ -1774,10 +1775,10 @@ define_class!(
             button.setToolTip(tip.as_deref());
         }
 
-        /// "Sair do Vupt" antes de o painel existir: nada a fechar, só sai.
+        /// "Sair do Vupt" antes de o painel existir.
         #[unsafe(method(reallyQuit:))]
         fn really_quit(&self, _sender: Option<&AnyObject>) {
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            controller().quick_action(Q_QUIT);
         }
     }
 );
@@ -1835,6 +1836,16 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NS
     timer.fire();
 
     STUB.with(|s| s.set(stub).ok());
+}
+
+/// Põe ou tira o Vupt do Dock e guarda a escolha: ela vale também depois de reiniciar.
+fn set_dock(app: &NSApplication, on: bool) {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(!on, ns_string!("foraDoDock"));
+    app.setActivationPolicy(if on {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    });
 }
 
 pub fn show() {

@@ -26,7 +26,7 @@ O Vupt fica na barra de menus e abre um painel no estilo da Central de Controle:
 | **Abrem sozinhos** | | Lista o que abre sozinho no login (LaunchAgents) e liga ou desliga cada um. "Incluir apps" traz também os de "Abrir ao iniciar sessão"; o macOS pede a sua permissão na primeira vez. Nada é apagado; vale no próximo login. |
 | **Ajustes** | | Abrir no login, trocar os atalhos, pausar o clipboard, permissão de Acessibilidade. |
 
-Clicar no ícone da barra de menus abre o painel; o clique direito abre o menu. Aberto por você, o Vupt aparece no Dock; <kbd>⌘</kbd> <kbd>Q</kbd> tira do Dock e ele continua na barra de menus (<kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>Q</kbd> encerra de verdade).
+Clicar no ícone da barra de menus abre o painel; o clique direito abre o menu. O Vupt aparece no Dock, inclusive depois de reiniciar o Mac; <kbd>⌘</kbd> <kbd>Q</kbd> tira do Dock e ele continua na barra de menus (<kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>Q</kbd> encerra de verdade).
 
 Com o alternador aberto: <kbd>←</kbd> <kbd>→</kbd> movem, <kbd>Esc</kbd> cancela, <kbd>M</kbd> minimiza, <kbd>W</kbd> fecha a janela e <kbd>Q</kbd> encerra o app.
 

@@ -16,7 +16,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSStatusBar,
     NSVariableStatusItemLength,
 };
-use objc2_foundation::{ns_string, NSBundle, NSData, NSSize};
+use objc2_foundation::{ns_string, NSBundle, NSData, NSSize, NSUserDefaults};
 
 fn main() {
     let mtm = MainThreadMarker::new().expect("precisa rodar na thread principal");
@@ -24,16 +24,29 @@ fn main() {
         return;
     }
     let app = NSApplication::sharedApplication(mtm);
-    // Aberto pela pessoa, fica no Dock até ela fechar (⌘Q); no login (--background), só na
-    // barra de menus. Quem decide o que o ⌘Q faz é o window.rs.
-    let background = std::env::args().any(|arg| arg == "--background") || std::env::var_os("VUPT_SNAPSHOT").is_some();
-    app.setActivationPolicy(if background {
+    // Fica no Dock até a pessoa fechar (⌘Q); o window.rs guarda a escolha. No login
+    // (--background) só não abre o painel.
+    let snapshot = std::env::var_os("VUPT_SNAPSHOT").is_some();
+    let background = std::env::args().any(|arg| arg == "--background");
+    let defaults = NSUserDefaults::standardUserDefaults();
+    if !snapshot && !background {
+        defaults.removeObjectForKey(ns_string!("foraDoDock")); // aberto pela pessoa: volta ao Dock
+    }
+    app.setActivationPolicy(if snapshot || (background && defaults.boolForKey(ns_string!("foraDoDock"))) {
         NSApplicationActivationPolicy::Accessory
     } else {
         NSApplicationActivationPolicy::Regular
     });
 
+    // Item novo entra à esquerda de todos, e com a barra cheia isso é atrás do recorte da câmera.
+    // Só na primeira vez, nasce perto do relógio; depois vale onde a pessoa arrastar (⌘).
+    // ponytail: chave interna do AppKit; se um dia mudar, o ícone só volta a nascer à esquerda.
+    let place = ns_string!("NSStatusItem Preferred Position vupt");
+    if !snapshot && defaults.objectForKey(place).is_none() {
+        defaults.setDouble_forKey(0.0, place);
+    }
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    item.setAutosaveName(Some(ns_string!("vupt")));
     if let Some(button) = item.button(mtm) {
         // Símbolo do kit de marca (brand/), embutido para valer também fora do .app.
         // Template: o sistema pinta conforme o tema claro ou escuro.
