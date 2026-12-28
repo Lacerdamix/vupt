@@ -2,17 +2,19 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSButton,
-    NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
-    NSEventModifierFlags, NSFont, NSLineBreakMode, NSMenu, NSMenuItem, NSPanel, NSPasteboard, NSPasteboardTypeString,
-    NSScreen, NSScrollView, NSSearchField, NSSearchFieldDelegate, NSTableColumn, NSTableView, NSTableViewDataSource,
-    NSTextAlignment, NSTextField, NSTextFieldCell, NSTextFieldDelegate, NSTextView, NSWindowCollectionBehavior,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBeep,
+    NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSColor, NSControl, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont, NSImage, NSImageCell,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting, NSScreen, NSScrollView, NSSearchField, NSSearchFieldDelegate, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource,
+    NSTextAlignment, NSTextField, NSTextFieldCell, NSTextFieldDelegate, NSTextView, NSView, NSWindowCollectionBehavior,
     NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_foundation::{
@@ -20,11 +22,12 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
 use objc2_foundation::{
-    ns_string, NSIndexSet, NSInteger, NSNotification, NSPoint, NSRect, NSSize, NSString,
+    ns_string, NSArray, NSData, NSDictionary, NSIndexSet, NSInteger, NSNotification, NSPoint, NSRect, NSSize, NSString,
+    NSURL,
 };
 
 use crate::config;
-use crate::store::Store;
+use crate::store::{self, Kind, Store};
 
 /// Marcas que gerenciadores de senha põem no que não deve ser guardado (nspasteboard.org).
 const SECRET_TYPES: &[&str] = &["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"];
@@ -79,8 +82,7 @@ define_class!(
             column: Option<&NSTableColumn>,
             row: NSInteger,
         ) -> Option<Retained<AnyObject>> {
-            let number = column.is_some_and(|c| &*c.identifier() == ns_string!("atalho"));
-            self.preview_at(row, number)
+            self.value_at(row, &column.map(|c| c.identifier().to_string()).unwrap_or_default())
         }
     }
 
@@ -129,10 +131,17 @@ define_class!(
         /// Chamado um instante depois de fechar o painel, já com o foco de volta no app.
         #[unsafe(method(sendPaste))]
         fn send_paste(&self) {
-            for down in [true, false] {
-                let event = CGEvent::new_keyboard_event(None, KEY_V as u16, down);
-                CGEvent::set_flags(event.as_deref(), CGEventFlags::MaskCommand);
-                CGEvent::post(CGEventTapLocation::HIDEventTap, event.as_deref());
+            press_paste();
+        }
+
+        /// ⌘P: fixa o item selecionado, ou solta se já estava fixado.
+        #[unsafe(method(pinSelected:))]
+        fn pin_selected(&self, _sender: Option<&AnyObject>) {
+            let row = self.ivars().table.selectedRow();
+            if let Some(index) = self.selected_index() {
+                self.ivars().store.borrow_mut().toggle_pin(index);
+                self.refilter();
+                self.select(row);
             }
         }
 
@@ -161,14 +170,38 @@ impl Controller {
         self.refilter();
     }
 
-    fn preview_at(&self, row: NSInteger, number: bool) -> Option<Retained<AnyObject>> {
-        let text = match number {
-            true if row < 9 => format!("⌘{}", row + 1),
-            true => String::new(),
-            false => preview(&self.text_at(row)?),
+    /// O que a célula mostra: a prévia, a miniatura ou o atalho da linha.
+    fn value_at(&self, row: NSInteger, column: &str) -> Option<Retained<AnyObject>> {
+        let ivars = self.ivars();
+        let index = *ivars.shown.borrow().get(usize::try_from(row).ok()?)?;
+        let store = ivars.store.borrow();
+        let item = store.items.get(index)?;
+        let text = match column {
+            "miniatura" => {
+                let image = match store::kind(item) {
+                    Kind::Text(_) => return None,
+                    // Só a miniatura (96 px) é aberta; o PNG inteiro fica no disco.
+                    Kind::Image(name) => {
+                        let thumb = store.image_path(name)?.with_extension("thumb.png");
+                        NSImage::initByReferencingFile(NSImage::alloc(), &NSString::from_str(thumb.to_str()?))?
+                    }
+                    Kind::Files(paths) => NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(paths.first()?)),
+                };
+                return Some(Retained::into_super(Retained::into_super(image)));
+            }
+            "atalho" => {
+                let key = if row < 9 { format!("⌘{}", row + 1) } else { String::new() };
+                format!("{}{key}", if index < store.pinned { "fixo  " } else { "" })
+            }
+            _ => preview(item),
         };
-        let text = NSString::from_str(&text);
-        Some(Retained::into_super(Retained::into_super(text)))
+        Some(Retained::into_super(Retained::into_super(NSString::from_str(&text))))
+    }
+
+    /// Índice, no store, do item da linha selecionada.
+    fn selected_index(&self) -> Option<usize> {
+        let row = usize::try_from(self.ivars().table.selectedRow()).ok()?;
+        self.ivars().shown.borrow().get(row).copied()
     }
 
     fn handle_command(&self, command: Sel) -> bool {
@@ -181,8 +214,7 @@ impl Controller {
         } else if command == sel!(deleteToBeginningOfLine:) {
             // ⌘⌫ apaga o item selecionado do histórico.
             let row = self.ivars().table.selectedRow();
-            let index = usize::try_from(row).ok().and_then(|row| self.ivars().shown.borrow().get(row).copied());
-            if let Some(index) = index {
+            if let Some(index) = self.selected_index() {
                 self.ivars().store.borrow_mut().remove(index);
                 self.refilter();
                 self.select(row.min(self.ivars().shown.borrow().len() as NSInteger - 1));
@@ -230,48 +262,50 @@ impl Controller {
         }
         ivars.search.setStringValue(ns_string!(""));
         self.refilter();
-        // No meio da tela onde o mouse está, um pouco acima do centro.
-        let mouse = NSEvent::mouseLocation();
-        let mtm = self.mtm();
-        let screen = NSScreen::screens(mtm)
-            .iter()
-            .find(|screen| {
-                let f = screen.frame();
-                mouse.x >= f.origin.x && mouse.x < f.origin.x + f.size.width && mouse.y >= f.origin.y && mouse.y < f.origin.y + f.size.height
-            })
-            .or_else(|| NSScreen::mainScreen(mtm));
-        match screen {
-            Some(screen) => {
-                let f = screen.visibleFrame();
-                ivars.panel.setFrameOrigin(NSPoint::new(
-                    f.origin.x + (f.size.width - WIDTH) / 2.0,
-                    f.origin.y + (f.size.height - HEIGHT) * 0.6,
-                ));
-            }
-            None => ivars.panel.center(),
-        }
-        // Painel não ativável: recebe teclado sem tirar o app atual da frente.
-        ivars.panel.makeKeyAndOrderFront(None);
-        ivars.panel.makeFirstResponder(Some(&ivars.search));
+        open_finder(&ivars.panel, &ivars.search);
     }
 
     /// Fecha o painel, põe o item no pasteboard e simula ⌘V no app em foco.
     fn paste_selected(&self) {
-        let Some(text) = self.text_at(self.ivars().table.selectedRow()) else { return };
+        let Some(item) = self.text_at(self.ivars().table.selectedRow()) else { return };
+        if !write(&self.ivars().store.borrow(), &item) {
+            NSBeep(); // a imagem ou o arquivo não está mais onde estava
+            return;
+        }
         self.ivars().panel.orderOut(None);
-        write(&text);
-        // Se o próprio Vupt está na frente (painel principal aberto), devolve o foco ao app
-        // de antes; senão o ⌘V cairia no Vupt.
-        let app = NSApplication::sharedApplication(self.mtm());
-        let delay = if app.isActive() {
-            app.hide(None);
-            0.25f64
-        } else {
-            0.05f64
-        };
+        self.paste_soon();
+    }
+
+    fn paste_soon(&self) {
+        let delay = paste_delay(self.mtm());
         let _: () = unsafe {
             msg_send![self, performSelector: sel!(sendPaste), withObject: None::<&AnyObject>, afterDelay: delay]
         };
+    }
+
+    /// Troca o que está copiado pelo mesmo texto sem formatação e cola.
+    fn paste_plain(&self) {
+        let ivars = self.ivars();
+        self.tick(); // o que acabou de ser copiado ainda pode não ter entrado no histórico
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) else {
+            NSBeep(); // imagem ou nada copiado
+            return;
+        };
+        // Uma senha continua marcada como senha depois da troca.
+        let marks: Vec<_> = SECRET_TYPES
+            .iter()
+            .map(|name| NSString::from_str(name))
+            .filter(|name| pasteboard.types().is_some_and(|types| types.containsObject(name)))
+            .collect();
+        pasteboard.clearContents();
+        pasteboard.setString_forType(&text, unsafe { NSPasteboardTypeString });
+        for mark in &marks {
+            pasteboard.setString_forType(ns_string!(""), mark);
+        }
+        // Não é uma cópia nova: o histórico já decidiu se guardava ou não.
+        ivars.change_count.set(pasteboard.changeCount());
+        self.paste_soon();
     }
 
     /// Roda a cada `poll_ms`. Só lê o conteúdo quando o contador muda.
@@ -290,9 +324,9 @@ impl Controller {
         if ivars.change_count.replace(count) == count || ivars.paused.get() || ignored_app {
             return;
         }
-        // Lê o texto antes de checar as marcas: se o conteúdo mudar no meio, o contador
-        // muda e descartamos, em vez de gravar um texto conferido contra as marcas de outro.
-        let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) else { return };
+        // Lê o conteúdo antes de checar as marcas: se ele mudar no meio, o contador muda e
+        // descartamos, em vez de gravar algo conferido contra as marcas de outro.
+        let Some(copied) = read(&pasteboard) else { return };
         let secret = config::get().ignore_concealed && pasteboard.types().is_none_or(|types| {
             types.iter().any(|t| SECRET_TYPES.contains(&t.to_string().as_str()))
         });
@@ -302,17 +336,101 @@ impl Controller {
         if secret || from_ignored || pasteboard.changeCount() != count {
             return; // se mudou no meio, o próximo tick confere de novo
         }
-        if ivars.store.borrow_mut().push(&text.to_string()) && ivars.panel.isVisible() {
+        // Só depois de passar pelo filtro de segredos é que a imagem vai para o disco.
+        let item = match copied {
+            Copied::Files(paths) => store::files(&paths),
+            Copied::Text(text) => store::text(&text),
+            Copied::Image(png) => {
+                let store = ivars.store.borrow();
+                let Some(item) = store.save_image(&png.to_vec()) else { return };
+                if let Kind::Image(name) = store::kind(&item) {
+                    store.image_path(name).map(make_thumb);
+                }
+                item
+            }
+        };
+        if ivars.store.borrow_mut().push(&item) && ivars.panel.isVisible() {
             self.refilter();
         }
     }
 }
 
-/// Põe o texto no pasteboard. O watcher vê essa escrita e sobe o item para o topo do histórico.
-fn write(text: &str) {
+enum Copied {
+    Files(Vec<String>),
+    Text(String),
+    Image(Retained<NSData>),
+}
+
+/// O que há no pasteboard, na ordem do que vale guardar: arquivo, texto, imagem.
+/// ponytail: quando o app oferece texto e imagem juntos (célula de planilha, imagem de página
+/// web com o endereço), fica o texto.
+fn read(pasteboard: &NSPasteboard) -> Option<Copied> {
+    if let Some(items) = pasteboard.pasteboardItems() {
+        let paths: Vec<String> = items
+            .iter()
+            .filter_map(|item| {
+                let url = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+                Some(NSURL::URLWithString(&url)?.path()?.to_string())
+            })
+            .collect();
+        if !paths.is_empty() {
+            return Some(Copied::Files(paths));
+        }
+    }
+    if let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) {
+        return Some(Copied::Text(text.to_string()));
+    }
+    // PNG como veio (captura de tela, navegador); TIFF (Pré-Visualização) vira PNG.
+    pasteboard
+        .dataForType(unsafe { NSPasteboardTypePNG })
+        .or_else(|| {
+            let tiff = pasteboard.dataForType(unsafe { NSPasteboardTypeTIFF })?;
+            if tiff.len() > 4 * store::MAX_IMAGE_BYTES {
+                return None; // nem tenta converter: travaria o app por nada
+            }
+            unsafe {
+                NSBitmapImageRep::imageRepWithData(&tiff)?
+                    .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+            }
+        })
+        .filter(|png| png.len() <= store::MAX_IMAGE_BYTES)
+        .map(Copied::Image)
+}
+
+/// Miniatura para a lista, feita pelo `sips` do sistema, fora da thread principal.
+fn make_thumb(png: PathBuf) {
+    let thumb = png.with_extension("thumb.png");
+    if !thumb.exists() {
+        std::thread::spawn(move || Command::new("/usr/bin/sips").args(["-Z", "96"]).arg(&png).arg("--out").arg(&thumb).output());
+    }
+}
+
+/// Põe o item no pasteboard. O watcher vê essa escrita e sobe o item para o topo do histórico.
+/// `false` se a imagem ou algum dos arquivos não existe mais.
+fn write(store: &Store, item: &str) -> bool {
     let pasteboard = NSPasteboard::generalPasteboard();
-    pasteboard.clearContents();
-    pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    match store::kind(item) {
+        Kind::Text(text) => {
+            pasteboard.clearContents();
+            pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+        }
+        Kind::Image(name) => {
+            let Some(png) = store.image_path(name).and_then(|path| std::fs::read(path).ok()) else { return false };
+            pasteboard.clearContents();
+            pasteboard.setData_forType(Some(&NSData::with_bytes(&png)), unsafe { NSPasteboardTypePNG })
+        }
+        Kind::Files(paths) => {
+            if !paths.iter().all(|path| Path::new(path).exists()) {
+                return false;
+            }
+            let urls: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+                .iter()
+                .map(|path| ProtocolObject::from_retained(NSURL::fileURLWithPath(&NSString::from_str(path))))
+                .collect();
+            pasteboard.clearContents();
+            pasteboard.writeObjects(&NSArray::from_retained_slice(&urls))
+        }
+    }
 }
 
 fn is_ignored(bundle_id: &str) -> bool {
@@ -320,8 +438,8 @@ fn is_ignored(bundle_id: &str) -> bool {
 }
 
 /// Uma linha para a lista: sem quebras e sem o texto inteiro.
-fn preview(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+fn preview(item: &str) -> String {
+    let line = store::label(item).split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(200) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
         None => line,
@@ -341,9 +459,61 @@ fn menu_item(mtm: MainThreadMarker, title: &NSString, action: Sel, target: &Cont
     item
 }
 
-/// Monta o painel uma vez (fica escondido), liga o watcher e põe os itens no menu.
-pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
-    let poll_secs = config::get().poll_secs;
+/// Mostra um painel de busca no meio da tela em uso.
+pub fn open_finder(panel: &NSPanel, search: &NSSearchField) {
+    let mtm = panel.mtm();
+    // No meio da tela onde o mouse está, um pouco acima do centro.
+    let mouse = NSEvent::mouseLocation();
+    let screen = NSScreen::screens(mtm)
+        .iter()
+        .find(|screen| {
+            let f = screen.frame();
+            mouse.x >= f.origin.x && mouse.x < f.origin.x + f.size.width && mouse.y >= f.origin.y && mouse.y < f.origin.y + f.size.height
+        })
+        .or_else(|| NSScreen::mainScreen(mtm));
+    match screen {
+        Some(screen) => {
+            let f = screen.visibleFrame();
+            panel.setFrameOrigin(NSPoint::new(
+                f.origin.x + (f.size.width - WIDTH) / 2.0,
+                f.origin.y + (f.size.height - HEIGHT) * 0.6,
+            ));
+        }
+        None => panel.center(),
+    }
+    // Painel não ativável: recebe teclado sem tirar o app atual da frente.
+    panel.makeKeyAndOrderFront(None);
+    panel.makeFirstResponder(Some(search));
+}
+
+/// Simula o ⌘V no app em foco.
+pub fn press_paste() {
+    for down in [true, false] {
+        let event = CGEvent::new_keyboard_event(None, KEY_V as u16, down);
+        CGEvent::set_flags(event.as_deref(), CGEventFlags::MaskCommand);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, event.as_deref());
+    }
+}
+
+/// Quanto esperar antes do ⌘V. Se o próprio Vupt está na frente (painel principal aberto),
+/// devolve antes o foco ao app de trás; senão o ⌘V cairia no Vupt.
+pub fn paste_delay(mtm: MainThreadMarker) -> f64 {
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isActive() {
+        app.hide(None);
+        0.25
+    } else {
+        0.05
+    }
+}
+
+/// Um painel de busca escondido: campo em cima, lista no meio (colunas texto, miniatura e
+/// atalho) e as teclas no rodapé. Serve ao histórico e à paleta de comandos.
+pub fn finder(
+    mtm: MainThreadMarker,
+    placeholder: &NSString,
+    keys: &NSString,
+) -> (Retained<NSPanel>, Retained<NSSearchField>, Retained<NSTableView>) {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::NonactivatingPanel
@@ -353,7 +523,7 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
         frame,
         style,
         NSBackingStoreType::Buffered,
-        true, // só cria a superfície de vídeo quando a janela aparece
+        std::env::var_os("VUPT_SNAPSHOT").is_none(), // só cria a superfície de vídeo quando a janela aparece
     );
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setFloatingPanel(true);
@@ -371,15 +541,24 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
         mtm.alloc(),
         NSRect::new(NSPoint::new(16.0, HEIGHT - 44.0), NSSize::new(WIDTH - 32.0, 30.0)),
     );
-    search.setPlaceholderString(Some(ns_string!("Buscar no que você copiou")));
+    search.setPlaceholderString(Some(placeholder));
     search.setFont(Some(&NSFont::systemFontOfSize(15.0)));
 
     let list = NSRect::new(NSPoint::new(8.0, FOOT_AREA), NSSize::new(WIDTH - 16.0, HEIGHT - SEARCH_AREA - FOOT_AREA));
-    let table = NSTableView::initWithFrame(mtm.alloc(), list);
-    for (id, width) in [(ns_string!("texto"), WIDTH - 90.0), (ns_string!("atalho"), 40.0)] {
+    // A tabela vive dentro da rolagem: começa no zero dela, não na posição da janela.
+    let table = NSTableView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), list.size));
+    // Sobra ou falta de largura (as margens do estilo da tabela) sai da coluna do texto, nunca do atalho.
+    table.setColumnAutoresizingStyle(NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle);
+    for (id, width) in [(ns_string!("texto"), WIDTH - 182.0), (ns_string!("miniatura"), 52.0), (ns_string!("atalho"), 70.0)] {
         let column = NSTableColumn::initWithIdentifier(mtm.alloc(), id);
         column.setWidth(width);
         column.setEditable(false);
+        if width == 52.0 {
+            // Miniatura da imagem ou ícone do arquivo; vazia nas linhas de texto.
+            unsafe { column.setDataCell(&NSImageCell::new(mtm)) };
+            table.addTableColumn(&column);
+            continue;
+        }
         // SAFETY: a célula padrão de uma coluna de tabela é um NSTextFieldCell.
         let cell: Retained<NSTextFieldCell> = unsafe { Retained::cast_unchecked(column.dataCell()) };
         if width > 100.0 {
@@ -402,9 +581,10 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
     scroll.setHasVerticalScroller(true);
     scroll.setDrawsBackground(false);
     scroll.setDocumentView(Some(&table));
+    table.sizeToFit();
 
     let foot = NSTextField::labelWithString(
-        ns_string!("↩ ou clique cola   ·   ⌘1–9 cola direto   ·   ⌘⌫ apaga o item   ·   esc fecha"),
+        keys,
         mtm,
     );
     foot.setFont(Some(&NSFont::systemFontOfSize(11.0)));
@@ -416,6 +596,18 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
     content.addSubview(&search);
     content.addSubview(&scroll);
     content.addSubview(&foot);
+    (panel, search, table)
+}
+
+/// Monta o painel uma vez (fica escondido), liga o watcher e põe os itens no menu.
+pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
+    let poll_secs = config::get().poll_secs;
+    let (panel, search, table) = finder(
+        mtm,
+        ns_string!("Buscar no que você copiou"),
+        ns_string!("↩ ou clique cola   ·   ⌘1–9 cola direto   ·   ⌘P fixa   ·   ⌘⌫ apaga   ·   esc fecha"),
+    );
+    let content = panel.contentView().expect("painel sem contentView");
     // Botões sem tamanho, só para dar ⌘1 a ⌘9 ao painel.
     let quick: Vec<Retained<NSButton>> = (1..=9)
         .map(|n| {
@@ -427,6 +619,10 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
             button
         })
         .collect();
+    let pin_key = NSButton::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)));
+    pin_key.setKeyEquivalent(ns_string!("p"));
+    pin_key.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    content.addSubview(&pin_key);
     let pause_item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), ns_string!("Pausar clipboard"), Some(sel!(togglePause:)), ns_string!(""))
     };
@@ -454,6 +650,8 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu) {
             button.setTarget(Some(&controller));
             button.setAction(Some(sel!(quickPaste:)));
         }
+        pin_key.setTarget(Some(&controller));
+        pin_key.setAction(Some(sel!(pinSelected:)));
         ivars.search.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     }
     ivars.panel.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
@@ -491,7 +689,27 @@ pub fn count() -> usize {
     CONTROLLER.with(|c| c.get().map_or(0, |c| c.ivars().store.borrow().items.len()))
 }
 
-/// Prévia de `n` itens a partir de `offset`, do mais recente para o mais antigo.
+/// Quantos itens estão fixados: são os primeiros da lista.
+pub fn pinned() -> usize {
+    CONTROLLER.with(|c| c.get().map_or(0, |c| c.ivars().store.borrow().pinned))
+}
+
+/// O painel de busca já preenchido, só para a imagem de conferência.
+pub fn snapshot_view() -> Option<Retained<NSView>> {
+    CONTROLLER.with(|c| {
+        let c = c.get()?;
+        c.refilter();
+        // Fora da tela o fundo da janela não é desenhado: pinta o da lista para o texto claro aparecer.
+        if let Some(scroll) = c.ivars().table.enclosingScrollView() {
+            scroll.setBackgroundColor(&NSColor::colorWithSRGBRed_green_blue_alpha(0.067, 0.067, 0.075, 1.0));
+            scroll.setDrawsBackground(true);
+            scroll.tile();
+        }
+        c.ivars().panel.contentView()
+    })
+}
+
+/// Prévia de `n` itens a partir de `offset`: os fixados, depois do mais recente para o mais antigo.
 pub fn recent(offset: usize, n: usize) -> Vec<String> {
     CONTROLLER.with(|c| {
         c.get().map_or(Vec::new(), |c| c.ivars().store.borrow().items.iter().skip(offset).take(n).map(|t| preview(t)).collect())
@@ -506,28 +724,38 @@ fn still_at(store: &Store, index: usize, shown: &str) -> bool {
     store.items.get(index).is_some_and(|text| preview(text) == shown)
 }
 
-/// Põe o item de volta no pasteboard, sem colar. `false` se a lista estava desatualizada.
+/// Põe o item de volta no pasteboard, sem colar. `false` se a lista estava desatualizada
+/// ou se a imagem ou o arquivo não existe mais.
 pub fn copy(index: usize, shown: &str) -> bool {
-    let text = CONTROLLER.with(|c| {
-        let c = c.get()?;
-        let store = c.ivars().store.borrow();
-        still_at(&store, index, shown).then(|| store.items[index].clone())
-    });
-    text.map(|text| write(&text)).is_some()
+    CONTROLLER.with(|c| {
+        c.get().is_some_and(|c| {
+            let store = c.ivars().store.borrow();
+            still_at(&store, index, shown) && write(&store, &store.items[index])
+        })
+    })
 }
 
-/// Apaga o item. `false` se a lista estava desatualizada.
-pub fn remove(index: usize, shown: &str) -> bool {
+fn change(index: usize, shown: &str, act: fn(&mut Store, usize)) -> bool {
     CONTROLLER.with(|c| {
         c.get().is_some_and(|c| {
             let mut store = c.ivars().store.borrow_mut();
             let ok = still_at(&store, index, shown);
             if ok {
-                store.remove(index);
+                act(&mut store, index);
             }
             ok
         })
     })
+}
+
+/// Apaga o item. `false` se a lista estava desatualizada.
+pub fn remove(index: usize, shown: &str) -> bool {
+    change(index, shown, Store::remove)
+}
+
+/// Fixa o item, ou solta se já estava fixado. `false` se a lista estava desatualizada.
+pub fn pin(index: usize, shown: &str) -> bool {
+    change(index, shown, Store::toggle_pin)
 }
 
 pub fn clear() {
@@ -542,7 +770,20 @@ pub fn toggle_pause() {
     CONTROLLER.with(|c| c.get().map(|c| c.flip_pause()));
 }
 
-/// Abre ou fecha o painel. Chamado pelo event tap, que roda no run loop principal.
+pub fn paste_plain() {
+    CONTROLLER.with(|c| c.get().map(|c| c.paste_plain()));
+}
+
+/// Cola o item `index`, se ele ainda for o que a lista mostrava.
+pub fn paste_item(index: usize, shown: &str) {
+    if copy(index, shown) {
+        CONTROLLER.with(|c| c.get().map(|c| c.paste_soon()));
+    } else {
+        NSBeep();
+    }
+}
+
+/// Abre ou fecha o painel. Chamado pelo atalho, no run loop principal.
 pub fn toggle() {
     CONTROLLER.with(|c| c.get().map(|c| c.toggle()));
 }

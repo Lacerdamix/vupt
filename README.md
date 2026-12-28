@@ -15,12 +15,16 @@ O Vupt fica na barra de menus e abre um painel no estilo da Central de Controle:
 
 | | Atalho | |
 |---|---|---|
-| **Clipboard** | <kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>V</kbd> | Abre o histórico com busca. <kbd>↩</kbd> ou um clique cola, <kbd>⌘</kbd> <kbd>1</kbd>–<kbd>9</kbd> cola direto, <kbd>⌘</kbd> <kbd>⌫</kbd> apaga o item. |
+| **Clipboard** | <kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>V</kbd> | Abre o histórico com busca: texto, imagens e arquivos copiados. <kbd>↩</kbd> ou um clique cola, <kbd>⌘</kbd> <kbd>1</kbd>–<kbd>9</kbd> cola direto, <kbd>⌘</kbd> <kbd>P</kbd> fixa o item (fixado fica no topo e não sai no Limpar), <kbd>⌘</kbd> <kbd>⌫</kbd> apaga. |
 | **Janelas** | <kbd>⌥</kbd> <kbd>Tab</kbd> | Alterna entre janelas (não só entre apps), na ordem de uso. <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>Tab</kbd> volta. |
-
-| **Armazenamento** | | Caches, maiores arquivos e desinstalador (o app e os restos em `~/Library`). Lista com tamanhos antes; só vai para a Lixeira o que você marcar. |
+| **Colar sem formatação** | <kbd>⌘</kbd> <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>V</kbd> | Cola só o texto do que está copiado, sem fonte, cor nem link. |
+| **Paleta** | <kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>K</kbd> | Busca apps, ações do Vupt e os seus trechos prontos (`~/.config/vupt/trechos.md`). <kbd>↩</kbd> abre ou cola. |
+| **Arrumar janelas** | <kbd>⌃</kbd> <kbd>⌥</kbd> + setas | Metade esquerda ou direita, tela cheia e outro monitor. |
+| **Manter acordado** | | Um botão no painel impede o Mac de dormir enquanto estiver ligado. |
+| **Armazenamento** | | Caches, maiores arquivos, pastas de projeto que se recriam (`node_modules`, `target`, `.venv`…) e desinstalador (o app e os restos em `~/Library`). Lista com tamanhos antes; só vai para a Lixeira o que você marcar. Avisa no ícone quando o disco está quase cheio. |
 | **Memória** | | Uso da RAM e os maiores processos, com um Encerrar que pede ao app para fechar. |
-| **Ajustes** | | Abrir no login, pausar o clipboard, permissão de Acessibilidade. |
+| **Abrem sozinhos** | | Lista o que abre sozinho no login (LaunchAgents) e liga ou desliga cada um. "Incluir apps" traz também os de "Abrir ao iniciar sessão"; o macOS pede a sua permissão na primeira vez. Nada é apagado; vale no próximo login. |
+| **Ajustes** | | Abrir no login, trocar os atalhos, pausar o clipboard, permissão de Acessibilidade. |
 
 Clicar no ícone da barra de menus abre o painel; o clique direito abre o menu. Aberto por você, o Vupt aparece no Dock; <kbd>⌘</kbd> <kbd>Q</kbd> tira do Dock e ele continua na barra de menus (<kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>Q</kbd> encerra de verdade).
 
@@ -38,13 +42,13 @@ Isso compila, monta e assina o `Vupt.app` e o copia para `/Applications`. Na pri
 
 ## Configurar
 
-O arquivo `~/.config/vupt/config.toml` é criado na primeira execução. Dá para trocar os atalhos, o tamanho do histórico, os apps ignorados e ligar o `launch_at_login`. Reabra o app depois de editar.
+O arquivo `~/.config/vupt/config.toml` é criado na primeira execução. Dá para trocar os atalhos, o tamanho do histórico, os apps ignorados e ligar o `launch_at_login`. Os atalhos também se trocam em Ajustes, no painel, e valem na hora; para o resto, reabra o app depois de editar.
 
 Se o arquivo tiver um erro, o Vupt desliga o clipboard e avisa no menu, em vez de adivinhar o que você quis dizer.
 
 ## Privacidade
 
-- O histórico fica só no seu Mac, em `~/Library/Application Support/vupt/`, legível apenas pelo seu usuário.
+- O histórico fica só no seu Mac, em `~/Library/Application Support/vupt/`, legível apenas pelo seu usuário. Imagem copiada é guardada ali como PNG (até 16 MB cada, 20 soltas; as fixadas não contam); de arquivo copiado fica só o caminho.
 - Senhas não entram: o Vupt ignora o que os gerenciadores de senha marcam como secreto e tudo o que vem dos apps em `ignore_apps`.
 - Nada é apagado sozinho: a limpeza lista antes e manda para a Lixeira, só dentro da sua pasta de usuário.
 - Nada sai para a rede.
@@ -63,4 +67,4 @@ O kit completo está em [`brand/`](brand/), com o [manual](brand/Manual-de-marca
 
 ## Próximos passos
 
-Editar os atalhos pelo painel, gerenciar os itens de login de outros apps, fixar itens do clipboard e baixar o uso de memória. O plano original está em [SPEC.md](SPEC.md).
+Baixar o uso de memória com o painel fechado. O plano original está em [SPEC.md](SPEC.md).

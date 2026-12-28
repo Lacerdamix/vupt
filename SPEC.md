@@ -54,7 +54,7 @@ Um único processo em Rust, sem Electron, sem webview e sem runtime pesado, que 
 ### v0.2 — Faxina (o que valia a pena no CCleaner)
 - [ ] **Faxina de caches:** mostra quanto ocupam `~/Library/Caches`, logs, Lixeira e caches de dev (Xcode DerivedData, `cargo`, `npm`, Homebrew) e remove o que for marcado
 - [ ] **Desinstalador completo:** remove o app junto com os restos em `~/Library` (preferências, caches, Application Support), achados pelo bundle ID
-- [ ] **Itens de inicialização:** lista e desliga o que abre sozinho no login (LaunchAgents e itens de login)
+- [x] **Itens de inicialização:** lista e desliga o que abre sozinho no login (só LaunchAgents do usuário e de `/Library`, via `launchctl enable|disable`; os apps de "Abrir ao iniciar sessão" ficam nos Ajustes do Sistema)
 
 Regras da faxina:
 - **Nada apaga sozinho.** Sempre mostra a lista com tamanhos antes, e manda para a Lixeira em vez de apagar direto.
@@ -64,9 +64,11 @@ Regras da faxina:
 ### Depois (v0.3+)
 - Maiores arquivos: varre uma pasta e lista o que mais ocupa disco
 - Quem está pesando: os 5 processos que mais usam RAM e CPU no menu, com botão de encerrar
-- Snippets fixos (como as "Snippets" do Clipy)
-- Imagens e arquivos no histórico (guardar só a referência ou um hash, não o binário inteiro na RAM)
-- Itens fixados (pin)
+- [x] Snippets fixos (como as "Snippets" do Clipy): `~/.config/vupt/trechos.md`, colados pela paleta
+- [x] Paleta de comandos (⌘⇧K), colar sem formatação (⌘⌥⇧V), arrumar janelas (⌃⌥ + setas), manter o Mac acordado (`caffeinate`)
+- [x] Atalhos do clipboard e da paleta por `RegisterEventHotKey`: o event tap fica cego em campo de senha (Secure Event Input)
+- [x] Imagens e arquivos no histórico: no arquivo `history` fica só a referência (`\x1e<hash>\x1eImagem L×A` ou `\x1fcaminho\x1f…`); o PNG vai para `history.images/<hash>.png`, com miniatura feita pelo `sips`
+- [x] Itens fixados (pin): começam com `\x1d` no arquivo, ficam no topo, fora do limite e do Limpar
 - Miniaturas de janela opcionais (`ScreenCaptureKit`, sob demanda)
 - Filtro do alternador por Space ou monitor atual
 - Temas (claro/escuro automático segue o sistema)
@@ -231,9 +233,9 @@ Pedido em 2026-12-23, a partir do mockup do manual da marca (`brand/Manual-de-ma
 |---|---|---|
 | Overview | Cartões de entrada para as outras seções, com um número de resumo em cada | feito |
 | Windows | Lista de janelas abertas e ajustes do alternador | alternador pronto; tela a fazer |
-| Clipboard | Histórico com busca, fixar e apagar itens | histórico pronto; tela a fazer |
-| Storage | Caches, maiores arquivos, desinstalador com restos; sempre lista antes e manda para a Lixeira | feito (caches, maiores arquivos e desinstalador com restos); itens de login a fazer |
+| Clipboard | Histórico com busca, fixar e apagar itens | feito |
+| Storage | Caches, maiores arquivos, desinstalador com restos; sempre lista antes e manda para a Lixeira | feito (caches, maiores arquivos, pastas de projeto recriáveis, desinstalador com restos e aviso de disco quase cheio); itens de login na página Abrem sozinhos |
 | Memory | Uso de memória, processos que mais consomem | feito (só leitura; encerrar processo e CPU total a fazer) |
-| Settings | Atalhos, abrir no login, apps ignorados (edita o `config.toml`) | arquivo pronto; tela a fazer |
+| Settings | Atalhos, abrir no login, apps ignorados (edita o `config.toml`) | feito (atalhos gravados pelo painel; apps ignorados só no arquivo) |
 
 Regras que continuam: nada apaga sozinho, nada sai para a rede, só a pasta do usuário. A janela só consome enquanto está aberta; fechada, o app volta a ser só o ícone na barra.

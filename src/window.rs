@@ -5,26 +5,26 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSEvent, NSScreen,
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
     NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSImage, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
     NSPanel, NSRunningApplication, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowButton,
-    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     ns_string, NSBundle, NSData, NSFileManager, NSFileSystemFreeSize, NSFileSystemSize, NSHomeDirectory,
     NSNotification, NSNumber, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
-use crate::{clipboard, config, permissions, switcher, sys};
+use crate::{clipboard, config, hotkeys, palette, permissions, switcher, sys};
 
 const W: f64 = 400.0;
 const H: f64 = 620.0;
@@ -40,9 +40,12 @@ const CLIPBOARD: usize = 2;
 const STORAGE: usize = 3;
 const MEMORY: usize = 4;
 const SETTINGS: usize = 5;
+/// O que abre sozinho no login; chega-se por Ajustes.
+const LOGIN: usize = 6;
 
 /// Linhas das listas de janelas e do histórico.
 const LIST_ROWS: usize = 12;
+const AGENT_ROWS: usize = 14;
 const RECENT: usize = 5;
 const ROWS: usize = 13;
 const ST_ROWS: usize = 12;
@@ -52,22 +55,40 @@ const MIN_BIG: u64 = 100 << 20;
 /// Quantos itens cada lista guarda; a tela mostra `ST_ROWS` por página.
 const LIST_MAX: usize = 60;
 /// Abas: nome, x e largura.
-const ST_MODES: [(&str, f64, f64); 3] = [("Caches", 0.0, 56.0), ("Maiores arquivos", 66.0, 112.0), ("Apps", 188.0, 40.0)];
-const APPS: usize = 2;
+const ST_MODES: [(&str, f64, f64); 4] =
+    [("Caches", 0.0, 50.0), ("Arquivos", 60.0, 60.0), ("Projetos", 130.0, 60.0), ("Apps", 200.0, 36.0)];
+const BIG: usize = 1;
+/// Pastas que o projeto recria: node_modules, target, .venv.
+const PROJECTS: usize = 2;
+const APPS: usize = 3;
 /// Lista do app escolhido na aba Apps: o app e o que ele deixou em ~/Library.
-const DETAIL: usize = 3;
+const DETAIL: usize = 4;
 
 // Ações rápidas (tag do botão), na ordem das linhas de Ajustes.
 const Q_LOGIN: usize = 0;
-const Q_DOCK: usize = 1;
-const Q_PAUSE: usize = 2;
-const Q_AX: usize = 3;
-const Q_CONFIG: usize = 4;
-const Q_QUIT: usize = 5;
-const SETTINGS_ROWS: [&str; 6] = [
-    "Abrir no login",
+const Q_AGENTS: usize = 1;
+const Q_DOCK: usize = 2;
+const Q_PAUSE: usize = 3;
+/// Os quatro atalhos, na ordem de config::HOT_*.
+const Q_HOTKEY: usize = 4;
+const Q_AX: usize = 8;
+const Q_CONFIG: usize = 9;
+const Q_QUIT: usize = 10;
+/// Fora das linhas: abre os Itens de Início nos Ajustes do Sistema.
+const Q_LOGIN_PANE: usize = 11;
+/// Fora das linhas: lista também os apps de "Abrir ao iniciar sessão".
+const Q_LOGIN_APPS: usize = 12;
+/// Fora das linhas: 1 hora acordado, depois até desligar, depois normal.
+const Q_AWAKE: usize = 13;
+const SETTINGS_ROWS: [&str; 11] = [
+    "Abrir o Vupt no login",
+    "O que mais abre sozinho",
     "Mostrar no Dock",
     "Clipboard",
+    "Atalho do histórico",
+    "Atalho do alternador",
+    "Atalho da paleta de comandos",
+    "Atalho de colar sem formato",
     "Permissão de Acessibilidade",
     "Editar o config.toml",
     "Encerrar o Vupt",
@@ -76,17 +97,18 @@ const SETTINGS_ROWS: [&str; 6] = [
 // Cores do kit (brand/tokens).
 const CARBON: u32 = 0x111113;
 const GRAPHITE: u32 = 0x242428;
-const VOLT: u32 = 0xC8FA75;
-const CLOUD: u32 = 0xF5F5F3;
+pub(crate) const VOLT: u32 = 0xC8FA75;
+pub(crate) const CLOUD: u32 = 0xF5F5F3;
 const MUTED: u32 = 0xA1A1AA;
 
-const SECTIONS: [(&str, &[u8]); 6] = [
+const SECTIONS: [(&str, &[u8]); 7] = [
     ("Visão geral", include_bytes!("../brand/icons/ui/overview.svg")),
     ("Janelas", include_bytes!("../brand/icons/ui/windows.svg")),
     ("Clipboard", include_bytes!("../brand/icons/ui/clipboard.svg")),
     ("Armazenamento", include_bytes!("../brand/icons/ui/storage.svg")),
     ("Memória", include_bytes!("../brand/icons/ui/memory.svg")),
     ("Ajustes", include_bytes!("../brand/icons/ui/settings.svg")),
+    ("Abrem sozinhos", &[]), // sem bloco na tela inicial, não usa ícone
 ];
 /// Blocos da tela inicial, na ordem em que aparecem.
 const TILES: [usize; 4] = [CLIPBOARD, WINDOWS, STORAGE, MEMORY];
@@ -97,6 +119,8 @@ thread_local! {
 
 /// Bloco da tela inicial: o resumo e a barrinha (memória e disco).
 struct Tile {
+    /// O atalho, no canto do bloco.
+    hint: Retained<NSTextField>,
     value: Retained<NSTextField>,
     bar: Retained<NSBox>,
 }
@@ -128,12 +152,19 @@ struct Ivars {
     win_rows: Vec<Row>,
     wins: RefCell<Vec<switcher::Win>>,
     clip_rows: Vec<Row>,
+    /// "fixar" ou "fixo" em cada linha do histórico.
+    clip_pins: Vec<Retained<NSTextField>>,
     clip_offset: Cell<usize>,
     clip_pager: Retained<NSTextField>,
     clip_clear: (Retained<NSBox>, Retained<NSTextField>),
     /// "Limpar" pede um segundo clique.
     clear_armed: Cell<bool>,
     set_rows: Vec<Row>,
+    agent_rows: Vec<Row>,
+    agents: RefCell<Vec<sys::Agent>>,
+    agent_offset: Cell<usize>,
+    agent_pager: Retained<NSTextField>,
+    login_rx: RefCell<Option<Receiver<Option<Vec<sys::Agent>>>>>,
     mem_head: Retained<NSTextField>,
     mem_stats: [Retained<NSTextField>; 2],
     bar: Retained<NSBox>,
@@ -158,12 +189,14 @@ struct Ivars {
     st_pager: Retained<NSTextField>,
     /// Botão "Mover para a Lixeira": fundo e texto, que mudam quando há algo marcado.
     st_trash: (Retained<NSBox>, Retained<NSTextField>),
-    /// Caches, maiores arquivos, apps e o detalhe do app escolhido.
-    scan: RefCell<[Vec<sys::Item>; 4]>,
+    /// Caches, maiores arquivos, pastas de projeto, apps e o detalhe do app escolhido.
+    scan: RefCell<[Vec<sys::Item>; 5]>,
     scanned: Cell<bool>,
     mode: Cell<usize>,
     /// Existe enquanto a análise roda em outra thread.
-    rx: RefCell<Option<Receiver<[Vec<sys::Item>; 3]>>>,
+    rx: RefCell<Option<Receiver<[Vec<sys::Item>; 4]>>>,
+    /// Existe enquanto os restos de um app são medidos: a lista e quantos vêm marcados.
+    detail_rx: RefCell<Option<Receiver<(Vec<sys::Item>, usize)>>>,
 }
 
 define_class!(
@@ -249,7 +282,9 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: Option<&AnyObject>) {
             self.refresh();
+            self.poll_login();
             self.poll_scan();
+            self.poll_detail();
         }
 
         #[unsafe(method(quick:))]
@@ -265,7 +300,7 @@ define_class!(
         /// Recentes da tela inicial: copia o item, pronto para colar.
         #[unsafe(method(recentCopy:))]
         fn recent_copy(&self, sender: &NSButton) {
-            self.copy(&self.ivars().recent, 0, sender.tag() as usize, HOME);
+            self.copy(&self.ivars().recent, clipboard::pinned(), sender.tag() as usize, HOME);
         }
 
         #[unsafe(method(clipCopy:))]
@@ -276,13 +311,13 @@ define_class!(
 
         #[unsafe(method(clipDelete:))]
         fn clip_delete(&self, sender: &NSButton) {
-            let ivars = self.ivars();
-            let row = sender.tag() as usize;
-            let Some(shown) = ivars.clip_rows.get(row).map(|r| r.main.stringValue().to_string()) else { return };
-            if !clipboard::remove(ivars.clip_offset.get() + row, &shown) {
-                self.say(CLIPBOARD, "A lista mudou. Confira e clique de novo.");
-            }
-            self.draw_clips();
+            self.clip_change(sender.tag() as usize, clipboard::remove);
+        }
+
+        /// Fixa o item da linha, ou solta se já estava fixado.
+        #[unsafe(method(clipPin:))]
+        fn clip_pin(&self, sender: &NSButton) {
+            self.clip_change(sender.tag() as usize, clipboard::pin);
         }
 
         /// Página anterior (tag 0) ou próxima (tag 1) do histórico.
@@ -298,18 +333,56 @@ define_class!(
             self.draw_clips();
         }
 
+        /// Liga ou desliga o agente da linha. Tem volta: é só clicar de novo.
+        #[unsafe(method(agentToggle:))]
+        fn agent_toggle(&self, sender: &NSButton) {
+            let ivars = self.ivars();
+            let index = ivars.agent_offset.get() + sender.tag() as usize;
+            let Some((label, on, app)) = ivars.agents.borrow().get(index).map(|a| (a.label.clone(), a.on, a.app.clone())) else { return };
+            let done = match &app {
+                Some(path) => sys::set_login_app(&home(), path, !on),
+                None => sys::set_agent(&home(), &label, !on),
+            };
+            let text = match (done, on) {
+                (false, _) => "O macOS não aceitou a troca.",
+                (true, true) => "Desligado. Segue aberto agora; não abre no próximo login.",
+                (true, false) => "Ligado de novo: volta a abrir no próximo login.",
+            };
+            // Relê: a linha mostra o que o launchd diz, não o que se esperava.
+            let apps = if app.is_some() {
+                sys::login_apps(&home()).unwrap_or_default()
+            } else {
+                ivars.agents.take().into_iter().filter(|a| a.app.is_some()).collect()
+            };
+            self.set_agents(apps);
+            self.say(LOGIN, text);
+        }
+
+        /// Página anterior (tag 0) ou próxima (tag 1) da lista do que abre sozinho.
+        #[unsafe(method(agentPage:))]
+        fn agent_page(&self, sender: &NSButton) {
+            let ivars = self.ivars();
+            let offset = ivars.agent_offset.get();
+            if sender.tag() == 0 {
+                ivars.agent_offset.set(offset.saturating_sub(AGENT_ROWS));
+            } else if offset + AGENT_ROWS < ivars.agents.borrow().len() {
+                ivars.agent_offset.set(offset + AGENT_ROWS);
+            }
+            self.draw_agents();
+        }
+
         /// Apagar o histórico não tem volta: o primeiro clique só arma, o segundo apaga.
         #[unsafe(method(clipClear:))]
         fn clip_clear(&self, _sender: Option<&AnyObject>) {
             let ivars = self.ivars();
-            if clipboard::count() == 0 {
+            if clipboard::count() == clipboard::pinned() {
                 return;
             }
             if ivars.clear_armed.replace(true) {
                 clipboard::clear();
-                self.say(CLIPBOARD, "Histórico apagado.");
+                self.say(CLIPBOARD, "Histórico apagado. Os fixados ficam.");
             } else {
-                self.say(CLIPBOARD, "Isso apaga todo o histórico e não tem volta. Clique de novo para confirmar.");
+                self.say(CLIPBOARD, "Isso apaga o histórico (menos os fixados) e não tem volta. Clique de novo para confirmar.");
             }
             self.draw_clips();
         }
@@ -338,6 +411,7 @@ define_class!(
         #[unsafe(method(storageMode:))]
         fn storage_mode(&self, sender: &NSButton) {
             self.ivars().mode.set(sender.tag() as usize);
+            self.ivars().detail_rx.take();
             self.render_storage(None);
         }
 
@@ -368,6 +442,7 @@ define_class!(
                 let _ = tx.send([
                     sys::caches(&home, MIN_CACHE, LIST_MAX),
                     sys::big_files(&home, MIN_BIG, LIST_MAX),
+                    sys::project_dirs(&home, MIN_CACHE, LIST_MAX),
                     sys::apps(&sys::app_dirs(&home), LIST_MAX),
                 ]);
             });
@@ -429,10 +504,12 @@ define_class!(
                     ivars.mode.set(APPS);
                 }
             }
-            let mut message = format!("Movido para a Lixeira: {moved} ({}).", sys::human(bytes));
-            if failed > 0 {
-                message += &format!(" {failed} não puderam ser movidos.");
-            }
+            // Na Lixeira o item segue ocupando o disco: o espaço só volta quando ela é esvaziada.
+            let message = if failed > 0 {
+                format!("Na Lixeira: {moved} ({}). {failed} não puderam ser movidos.", sys::human(bytes))
+            } else {
+                format!("Na Lixeira: {moved} ({}). Esvazie-a para liberar o espaço.", sys::human(bytes))
+            };
             self.render_storage(Some(&message));
             self.refresh();
         }
@@ -502,6 +579,7 @@ impl Controller {
         if let Some(timer) = ivars.timer.take() {
             timer.invalidate();
         }
+        hotkeys::record(None);
         ivars.panel.orderOut(None);
     }
 
@@ -518,6 +596,11 @@ impl Controller {
         };
         match action {
             Q_LOGIN => config::set_login_item(!config::login_item()),
+            Q_AGENTS => return self.select(LOGIN),
+            // Os apps de "Abrir ao iniciar sessão" só o sistema lista.
+            Q_LOGIN_PANE => open(NSURL::URLWithString(ns_string!(
+                "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+            ))),
             Q_DOCK => {
                 let on = app.activationPolicy() != NSApplicationActivationPolicy::Regular;
                 app.setActivationPolicy(if on {
@@ -527,6 +610,40 @@ impl Controller {
                 });
             }
             Q_PAUSE => clipboard::toggle_pause(),
+            Q_LOGIN_APPS => {
+                let (tx, rx) = mpsc::channel();
+                // Fora da thread principal: na primeira vez espera a pessoa responder ao macOS.
+                std::thread::spawn(move || tx.send(sys::login_apps(&home())));
+                self.ivars().login_rx.replace(Some(rx));
+                self.say(LOGIN, "Lendo… se o macOS perguntar, permita o System Events.");
+            }
+            Q_AWAKE => {
+                let ok = match sys::awake() {
+                    None => sys::keep_awake(Some(3600)),
+                    Some(Some(_)) => sys::keep_awake(None),
+                    Some(None) => {
+                        sys::let_sleep();
+                        true
+                    }
+                };
+                self.say(HOME, match sys::awake() {
+                    _ if !ok => "O macOS não deixou segurar o sono.",
+                    None => "O Mac volta a dormir normalmente.",
+                    Some(Some(_)) => "Acordado por 1 hora. Clique de novo: até desligar.",
+                    Some(None) => "Acordado até você desligar. Tampa fechada ainda dorme.",
+                });
+            }
+            _ if (Q_HOTKEY..Q_AX).contains(&action) => {
+                let which = action - Q_HOTKEY;
+                if !permissions::trusted() {
+                    self.say(SETTINGS, "Falta a Acessibilidade: sem ela o Vupt não vê as teclas.");
+                } else if hotkeys::recording() == Some(which) {
+                    self.hotkey_pressed(which, None);
+                } else {
+                    hotkeys::record(Some(which));
+                    self.say(SETTINGS, "Aperte o novo atalho. Esc mantém o atual.");
+                }
+            }
             // Só abre a tela certa dos Ajustes do Sistema; quem concede é a pessoa.
             Q_AX => open(NSURL::URLWithString(ns_string!(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -557,15 +674,43 @@ impl Controller {
         } else {
             "Pausado"
         };
-        for (toggle, on, state) in [(&ivars.toggles[0], recording, clip), (&ivars.toggles[1], dock, if dock { "Visível" } else { "Oculto" })] {
+        let awake = sys::awake();
+        let awake_text = match awake {
+            None => "Desligado".to_string(),
+            Some(None) => "Até desligar".to_string(),
+            Some(Some(min)) => format!("Mais {min} min"),
+        };
+        for (toggle, on, state) in [
+            (&ivars.toggles[0], recording, clip),
+            (&ivars.toggles[1], awake.is_some(), &awake_text),
+            (&ivars.toggles[2], dock, if dock { "Visível" } else { "Oculto" }),
+        ] {
             toggle.cell.setFillColor(&color(if on { VOLT } else { GRAPHITE }, if on { 0.16 } else { 1.0 }));
             toggle.main.setTextColor(Some(&color(if on { VOLT } else { CLOUD }, 1.0)));
             toggle.side.setStringValue(&NSString::from_str(state));
         }
+        let hot = |which| match hotkeys::recording() {
+            Some(waiting) if waiting == which => "Aperte as teclas…".to_string(),
+            _ => config::hotkey_of(which).text(),
+        };
+        for (tile, section) in ivars.tiles.iter().zip(TILES) {
+            let hint = match section {
+                CLIPBOARD if config::get().clipboard_enabled => hot(config::HOT_CLIP),
+                WINDOWS if config::get().switcher_enabled => hot(config::HOT_SWITCH),
+                _ => String::new(),
+            };
+            tile.hint.setStringValue(&NSString::from_str(&hint));
+        }
+        let hots = [config::HOT_CLIP, config::HOT_SWITCH, config::HOT_PALETTE, config::HOT_PLAIN].map(hot);
         let states = [
             if config::login_item() { "Ligado" } else { "Desligado" },
+            "Ver",
             if dock { "Sim" } else { "Não" },
             clip,
+            &hots[0],
+            &hots[1],
+            &hots[2],
+            &hots[3],
             if permissions::trusted() { "Concedida" } else { "Falta conceder" },
             "Abrir",
             "",
@@ -575,15 +720,87 @@ impl Controller {
         }
     }
 
+    /// O tap viu uma tecla enquanto o painel esperava o novo atalho. `None`: desistiu (Esc).
+    fn hotkey_pressed(&self, which: usize, new: Option<config::Hotkey>) {
+        let text = match new.map(|new| config::set_hotkey(which, new)) {
+            None => "Atalho mantido.",
+            // Segue esperando: a pessoa tenta outro sem clicar de novo.
+            Some(Err(why)) => return self.say(SETTINGS, why),
+            Some(Ok(())) => "Atalho trocado. Já está valendo.",
+        };
+        hotkeys::record(None);
+        self.say(SETTINGS, text);
+        self.sync_toggles();
+    }
+
     /// Copia o item da linha `row`, se ela ainda mostra o que está no histórico.
     fn copy(&self, rows: &[Row], offset: usize, row: usize, page: usize) {
         let Some(shown) = rows.get(row).map(|r| r.main.stringValue().to_string()) else { return };
         if clipboard::copy(offset + row, &shown) {
             self.say(page, "Copiado. É só colar com ⌘V.");
         } else {
-            self.say(page, "A lista mudou. Confira e clique de novo.");
+            self.say(page, "Não deu: a lista mudou ou o arquivo saiu do lugar. Confira e clique de novo.");
             self.refresh();
         }
+    }
+
+    /// Apaga ou fixa o item da linha, conferindo antes se a linha ainda mostra o mesmo item.
+    fn clip_change(&self, row: usize, act: fn(usize, &str) -> bool) {
+        let ivars = self.ivars();
+        let Some(shown) = ivars.clip_rows.get(row).map(|r| r.main.stringValue().to_string()) else { return };
+        if !act(ivars.clip_offset.get() + row, &shown) {
+            self.say(CLIPBOARD, "A lista mudou. Confira e clique de novo.");
+        }
+        self.draw_clips();
+    }
+
+    /// Troca a lista do que abre sozinho: os apps do login (se já lidos) e o que o launchd diz agora.
+    fn set_agents(&self, mut list: Vec<sys::Agent>) {
+        list.extend(sys::agents(&home()));
+        self.ivars().agents.replace(list);
+        self.draw_agents();
+    }
+
+    /// O temporizador de 2 s busca os apps do login que a thread leu.
+    fn poll_login(&self) {
+        let ivars = self.ivars();
+        let result = match ivars.login_rx.borrow().as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return;
+        }
+        ivars.login_rx.take();
+        match result.ok().flatten() {
+            Some(apps) => {
+                self.say(LOGIN, &format!("{} apps do login, no começo da lista.", apps.len()));
+                ivars.agent_offset.set(0);
+                self.set_agents(apps);
+            }
+            None => self.say(LOGIN, "Sem permissão: Ajustes › Privacidade › Automação › Vupt."),
+        }
+    }
+
+    /// Preenche a página do que abre sozinho.
+    fn draw_agents(&self) {
+        let ivars = self.ivars();
+        let agents = ivars.agents.borrow();
+        let offset = ivars.agent_offset.get();
+        for (i, row) in ivars.agent_rows.iter().enumerate() {
+            let agent = agents.get(offset + i);
+            row.cell.setHidden(agent.is_none());
+            let Some(agent) = agent else { continue };
+            row.main.setStringValue(&NSString::from_str(&agent.label));
+            row.main.setTextColor(Some(&color(if agent.on { CLOUD } else { MUTED }, 1.0)));
+            row.side.setStringValue(if agent.on { ns_string!("Ligado") } else { ns_string!("Desligado") });
+            row.side.setTextColor(Some(&color(if agent.on { VOLT } else { MUTED }, 1.0)));
+        }
+        let pager = match agents.len() {
+            0 => "Nada além do sistema abre sozinho.".to_string(),
+            count => format!("{}–{} de {count}", offset + 1, (offset + AGENT_ROWS).min(count)),
+        };
+        ivars.agent_pager.setStringValue(&NSString::from_str(&pager));
     }
 
     /// Preenche a página do histórico.
@@ -596,12 +813,17 @@ impl Controller {
             ivars.clip_offset.set(offset);
         }
         fill(&ivars.clip_rows, &clipboard::recent(offset, LIST_ROWS), "×");
+        for (i, pin) in ivars.clip_pins.iter().enumerate() {
+            let pinned = offset + i < clipboard::pinned();
+            pin.setStringValue(if pinned { ns_string!("fixo") } else { ns_string!("fixar") });
+            pin.setTextColor(Some(&color(if pinned { VOLT } else { MUTED }, 1.0)));
+        }
         let pager = match count {
             0 => "Nada copiado ainda.".to_string(),
             _ => format!("{}–{} de {count}", offset + 1, (offset + LIST_ROWS).min(count)),
         };
         ivars.clip_pager.setStringValue(&NSString::from_str(&pager));
-        let armed = ivars.clear_armed.get() && count > 0;
+        let armed = ivars.clear_armed.get() && count > clipboard::pinned();
         ivars.clip_clear.0.setFillColor(&color(if armed { VOLT } else { GRAPHITE }, 1.0));
         ivars.clip_clear.1.setTextColor(Some(&color(if armed { CARBON } else { CLOUD }, 1.0)));
         ivars.clip_clear.1.setStringValue(if armed { ns_string!("Confirmar") } else { ns_string!("Limpar") });
@@ -614,7 +836,7 @@ impl Controller {
         let wins = if trusted { switcher::windows() } else { Vec::new() };
         let texts: Vec<String> = wins.iter().map(|win| win.text()).collect();
         fill(&ivars.win_rows, &texts, "");
-        let keys = config::get().switcher_hotkey.text();
+        let keys = config::hotkey_of(config::HOT_SWITCH).text();
         self.say(
             WINDOWS,
             &if !trusted {
@@ -647,7 +869,6 @@ impl Controller {
 
     /// Mostra o app escolhido e o que ele deixou em ~/Library, tudo já marcado:
     /// a pessoa confere a lista, desmarca o que quiser e só então manda para a Lixeira.
-    /// ponytail: mede os restos na thread principal; passar para a thread da análise se travar.
     fn open_app(&self, index: usize) {
         let ivars = self.ivars();
         let Some((path, size)) = ivars.scan.borrow()[APPS].get(index).map(|i| (i.path.clone(), i.size)) else {
@@ -662,17 +883,35 @@ impl Controller {
         // ponytail: não valida a assinatura do app (SecStaticCode); fazer se isso virar produto.
         let id = if id_is_shared(&id, &path) { String::new() } else { id };
         let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        // Vêm marcados o app e os restos achados pelo identificador; os achados só pelo nome
-        // (que pode coincidir com o de outro app) ficam para a pessoa marcar.
         let home = home();
-        let mut items = sys::leftovers(&home, &id, "");
-        let by_id = items.len();
-        for item in sys::leftovers(&home, "", &name) {
-            if !items.iter().any(|known| known.path == item.path) {
-                items.push(item);
+        let (tx, rx) = mpsc::channel();
+        // Medir os restos de um app com gigabytes de dados leva minutos; fora da thread principal.
+        std::thread::spawn(move || {
+            // Vêm marcados o app e os restos achados pelo identificador; os achados só pelo nome
+            // (que pode coincidir com o de outro app) ficam para a pessoa marcar.
+            let mut items = sys::leftovers(&home, &id, "");
+            let by_id = items.len();
+            for item in sys::leftovers(&home, "", &name) {
+                if !items.iter().any(|known| known.path == item.path) {
+                    items.push(item);
+                }
+            }
+            items.insert(0, sys::Item { path, size });
+            let _ = tx.send((items, by_id));
+        });
+        // Quase sempre a resposta vem em milissegundos e a lista abre na hora.
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(detail) => self.show_detail(detail),
+            Err(_) => {
+                ivars.detail_rx.replace(Some(rx));
+                self.update_foot(Some("Medindo o que sai junto com o app…"));
             }
         }
-        items.insert(0, sys::Item { path, size });
+    }
+
+    fn show_detail(&self, (items, by_id): (Vec<sys::Item>, usize)) {
+        let ivars = self.ivars();
+        ivars.detail_rx.take();
         ivars.scan.borrow_mut()[DETAIL] = items;
         ivars.mode.set(DETAIL);
         self.render_storage(None);
@@ -680,6 +919,21 @@ impl Controller {
         ivars.checked.replace(marks);
         self.draw_rows();
         self.update_foot(None);
+    }
+
+    /// O temporizador de 2 s também busca os restos que demoraram a medir.
+    fn poll_detail(&self) {
+        let result = match self.ivars().detail_rx.borrow().as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(detail) => self.show_detail(detail),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.ivars().detail_rx.take();
+            }
+        }
     }
 
     /// O temporizador de 2 s da janela busca o resultado da análise.
@@ -690,8 +944,9 @@ impl Controller {
             None => return,
         };
         match result {
-            Ok([caches, big, apps]) => {
-                ivars.scan.replace([caches, big, apps, Vec::new()]);
+            Ok([caches, big, projects, apps]) => {
+                ivars.detail_rx.take();
+                ivars.scan.replace([caches, big, projects, apps, Vec::new()]);
                 ivars.scanned.set(true);
                 if ivars.mode.get() == DETAIL {
                     ivars.mode.set(APPS);
@@ -737,7 +992,7 @@ impl Controller {
                 Some(item) => {
                     let name = item.path.file_name().unwrap_or_default().to_string_lossy();
                     let title = match item.path.parent() {
-                        Some(folder) if mode == 1 || mode == DETAIL => match folder.strip_prefix(&home) {
+                        Some(folder) if mode == BIG || mode == PROJECTS || mode == DETAIL => match folder.strip_prefix(&home) {
                             Ok(rel) => format!("{name}  —  ~/{}", rel.display()),
                             Err(_) => format!("{name}  —  {}", folder.display()),
                         },
@@ -785,6 +1040,8 @@ impl Controller {
             "Nada grande o bastante por aqui.".to_string()
         } else if mode == APPS {
             "Clique num app para ver o que sai junto com ele.".to_string()
+        } else if mode == PROJECTS {
+            "O projeto recria estas pastas (npm install, cargo build…).".to_string()
         } else {
             "Marque o que quer mover para a Lixeira.".to_string()
         };
@@ -804,14 +1061,20 @@ impl Controller {
             page.setHidden(i != index);
         }
         ivars.clear_armed.set(false);
+        hotkeys::record(None);
         match index {
             HOME => self.say(HOME, "Clique direito no ícone da barra de menus abre o menu."),
             WINDOWS => self.draw_windows(),
             CLIPBOARD => {
                 ivars.clip_offset.set(0);
-                self.say(CLIPBOARD, &format!("Clique copia · × apaga · {} busca e cola direto", config::get().clipboard_hotkey.text()));
+                self.say(CLIPBOARD, &format!("Clique copia · × apaga · {} busca e cola direto", config::hotkey_of(config::HOT_CLIP).text()));
             }
             MEMORY => self.say(MEMORY, "Encerrar pede ao app para fechar, como ⌘Q."),
+            LOGIN => {
+                ivars.agent_offset.set(0);
+                self.set_agents(Vec::new());
+                self.say(LOGIN, "Clique liga ou desliga. Nada é apagado; vale no próximo login.");
+            }
             SETTINGS => self.say(SETTINGS, concat!("Vupt ", env!("CARGO_PKG_VERSION"), " · nada sai do seu Mac.")),
             _ => {}
         }
@@ -838,7 +1101,13 @@ impl Controller {
             let texts = [
                 format!("{clips} {}", if clips == 1 { "item" } else { "itens" }),
                 format!("{apps} {}", if apps == 1 { "app aberto" } else { "apps abertos" }),
-                disk.map_or("—".to_string(), |(free, _)| format!("{} livres", sys::human(free))),
+                disk.map_or("—".to_string(), |(free, total)| {
+                    if sys::disk_low(free, total) {
+                        format!("Quase cheio · {}", sys::human(free))
+                    } else {
+                        format!("{} livres", sys::human(free))
+                    }
+                }),
                 mem.as_ref().map_or("—".to_string(), |mem| format!("{} de {}", sys::human(mem.used()), sys::human(total))),
             ];
             let fracs = [
@@ -851,7 +1120,7 @@ impl Controller {
                 tile.value.setStringValue(&NSString::from_str(&text));
                 tile.bar.setFrameSize(NSSize::new((TILE_W - 28.0) * frac, 4.0));
             }
-            let mut recent = clipboard::recent(0, RECENT);
+            let mut recent = clipboard::recent(clipboard::pinned(), RECENT);
             if recent.is_empty() {
                 recent.push("Copie algo e ele aparece aqui.".to_string());
             }
@@ -864,9 +1133,10 @@ impl Controller {
             if let Some((free, total)) = disk() {
                 ivars.st_bar.setFrameSize(NSSize::new(BAR_W * disk_frac(free, total), 8.0));
                 ivars.st_head.setStringValue(&NSString::from_str(&format!(
-                    "{} livres de {}",
+                    "{} livres de {}{}",
                     sys::human(free),
-                    sys::human(total)
+                    sys::human(total),
+                    if sys::disk_low(free, total) { " · disco quase cheio" } else { "" }
                 )));
             }
         }
@@ -976,7 +1246,7 @@ fn home() -> PathBuf {
     PathBuf::from(NSHomeDirectory().to_string())
 }
 
-fn color(hex: u32, alpha: f64) -> Retained<NSColor> {
+pub(crate) fn color(hex: u32, alpha: f64) -> Retained<NSColor> {
     let channel = |shift: u32| ((hex >> shift) & 0xFF) as f64 / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
 }
@@ -1019,6 +1289,30 @@ fn icon(mtm: MainThreadMarker, svg: &[u8], hex: u32, frame: NSRect) -> Retained<
     view.setFrame(frame);
     view.setContentTintColor(Some(&color(hex, 1.0)));
     view
+}
+
+/// Fundo dos painéis: desfoque nativo com o Carbon por cima, acompanhando o tamanho da janela.
+pub(crate) fn frost(mtm: MainThreadMarker, panel: &NSPanel) {
+    let content = panel.contentView().expect("painel sem contentView");
+    let full = content.bounds();
+    let mut layers: Vec<Retained<NSView>> = Vec::new();
+    if std::env::var_os("VUPT_SNAPSHOT").is_some() {
+        // O desfoque não sai na imagem de conferência; fundo liso no lugar.
+        layers.push(Retained::into_super(boxed(mtm, full, &color(CARBON, 1.0), 0.0)));
+    } else {
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        let blur = NSVisualEffectView::initWithFrame(mtm.alloc(), full);
+        blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        blur.setState(NSVisualEffectState::Active);
+        layers.push(Retained::into_super(blur));
+        layers.push(Retained::into_super(boxed(mtm, full, &color(CARBON, 0.82), 0.0)));
+    }
+    for layer in layers {
+        layer.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        content.addSubview(&layer);
+    }
 }
 
 /// Botão da marca: fundo arredondado com o texto no meio. O clique vem de um `click` por cima.
@@ -1090,6 +1384,10 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
     panel.setTitlebarAppearsTransparent(true);
     panel.setFloatingPanel(true);
     panel.setHidesOnDeactivate(false);
+    // Sem isto o painel fica preso à área de trabalho e não aparece sobre um app em tela cheia.
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
     panel.setMovable(false);
     for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
         if let Some(button) = panel.standardWindowButton(kind) {
@@ -1097,22 +1395,9 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
         }
     }
     panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    frost(mtm, &panel);
     let content = panel.contentView().expect("painel sem contentView");
     let full = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H));
-    if snapshot {
-        // O desfoque não sai na imagem de conferência; fundo liso no lugar.
-        content.addSubview(&boxed(mtm, full, &color(CARBON, 1.0), 0.0));
-    } else {
-        // Desfoque nativo com o Carbon por cima.
-        panel.setOpaque(false);
-        panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        let blur = NSVisualEffectView::initWithFrame(mtm.alloc(), full);
-        blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
-        blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        blur.setState(NSVisualEffectState::Active);
-        content.addSubview(&blur);
-        content.addSubview(&boxed(mtm, full, &color(CARBON, 0.82), 0.0));
-    }
     let mut actions: Vec<(Retained<NSButton>, Sel)> = Vec::new();
 
     // Esc fecha o painel.
@@ -1121,11 +1406,12 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
     content.addSubview(&esc);
     actions.push((esc, sel!(hide:)));
 
-    let cfg = config::get();
     let mut pages = Vec::new();
     let mut foots = Vec::new();
     let mut tiles = Vec::new();
     let (mut recent, mut toggles, mut win_rows, mut clip_rows, mut set_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut agent_rows, mut clip_pins) = (Vec::new(), Vec::new());
+    let agent_pager = label(mtm, "", 12.0, false, MUTED, rect(H, PAD, 558.0, 260.0, 16.0));
     let mut proc_rows = Vec::new();
     let mut st_tabs = Vec::new();
     let mut st_rows = Vec::new();
@@ -1168,12 +1454,7 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
                 );
                 let tile = boxed(mtm, frame, &color(GRAPHITE, 1.0), 14.0);
                 tile.addSubview(&icon(mtm, SECTIONS[*section].1, VOLT, rect(TILE_H, 14.0, 14.0, 20.0, 20.0)));
-                let hint = match *section {
-                    CLIPBOARD if cfg.clipboard_enabled => cfg.clipboard_hotkey.text(),
-                    WINDOWS if cfg.switcher_enabled => cfg.switcher_hotkey.text(),
-                    _ => String::new(),
-                };
-                let hint = label(mtm, &hint, 11.0, false, MUTED, rect(TILE_H, TILE_W - 84.0, 17.0, 70.0, 14.0));
+                let hint = label(mtm, "", 11.0, false, MUTED, rect(TILE_H, TILE_W - 84.0, 17.0, 70.0, 14.0));
                 hint.setAlignment(NSTextAlignment::Right);
                 tile.addSubview(&hint);
                 tile.addSubview(&label(mtm, SECTIONS[*section].0, 14.0, true, CLOUD, rect(TILE_H, 14.0, 42.0, TILE_W - 28.0, 18.0)));
@@ -1188,7 +1469,7 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
                 let button = click(mtm, frame, SECTIONS[*section].0, *section);
                 page.addSubview(&button);
                 actions.push((button, sel!(navigate:)));
-                tiles.push(Tile { value, bar: fill });
+                tiles.push(Tile { hint, value, bar: fill });
             }
 
             page.addSubview(&label(mtm, "Copiados há pouco", 12.0, true, MUTED, rect(H, PAD, 290.0, 200.0, 16.0)));
@@ -1201,19 +1482,19 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
             actions.push((button, sel!(navigate:)));
             recent = rows(mtm, &page, 314.0, RECENT, 34.0, 0.0, "Copiar item", sel!(recentCopy:), &mut actions);
 
-            let toggle_w = (BAR_W - 16.0) / 3.0;
-            for (n, (title, state, tag)) in [("Clipboard", "", Q_PAUSE), ("Dock", "", Q_DOCK), ("Encerrar", "Sair do Vupt", Q_QUIT)].iter().enumerate() {
+            let toggle_w = (BAR_W - 24.0) / 4.0;
+            for (n, (title, state, tag)) in [("Clipboard", "", Q_PAUSE), ("Acordado", "", Q_AWAKE), ("Dock", "", Q_DOCK), ("Encerrar", "Sair", Q_QUIT)].iter().enumerate() {
                 let frame = rect(H, PAD + n as f64 * (toggle_w + 8.0), 522.0, toggle_w, 56.0);
                 let cell = boxed(mtm, frame, &color(GRAPHITE, 1.0), 12.0);
-                let main = label(mtm, title, 12.0, true, CLOUD, rect(56.0, 12.0, 11.0, toggle_w - 24.0, 16.0));
-                let side = label(mtm, state, 11.0, false, MUTED, rect(56.0, 12.0, 30.0, toggle_w - 24.0, 14.0));
+                let main = label(mtm, title, 12.0, true, CLOUD, rect(56.0, 9.0, 11.0, toggle_w - 14.0, 16.0));
+                let side = label(mtm, state, 11.0, false, MUTED, rect(56.0, 9.0, 30.0, toggle_w - 14.0, 14.0));
                 cell.addSubview(&main);
                 cell.addSubview(&side);
                 page.addSubview(&cell);
                 let button = click(mtm, frame, title, *tag);
                 page.addSubview(&button);
                 actions.push((button, sel!(quick:)));
-                if n < 2 {
+                if n < 3 {
                     toggles.push(Row { cell, main, side });
                 }
             }
@@ -1233,11 +1514,18 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
             let button = click(mtm, clear_frame, "Limpar o histórico", 0);
             page.addSubview(&button);
             actions.push((button, sel!(clipClear:)));
-            clip_rows = rows(mtm, &page, top, LIST_ROWS, 34.0, 16.0, "Copiar item", sel!(clipCopy:), &mut actions);
-            for r in 0..LIST_ROWS {
-                let button = click(mtm, rect(H, W - PAD - 40.0, top + r as f64 * 40.0, 40.0, 34.0), "Apagar item", r);
-                page.addSubview(&button);
-                actions.push((button, sel!(clipDelete:)));
+            clip_rows = rows(mtm, &page, top, LIST_ROWS, 34.0, 64.0, "Copiar item", sel!(clipCopy:), &mut actions);
+            for (r, row) in clip_rows.iter().enumerate() {
+                let pin = label(mtm, "", 12.0, false, MUTED, rect(34.0, BAR_W - 80.0, 9.0, 44.0, 16.0));
+                pin.setAlignment(NSTextAlignment::Right);
+                row.cell.addSubview(&pin);
+                clip_pins.push(pin);
+                // À direita da linha: "fixar" e, na ponta, o "×".
+                for (title, x, w, action) in [("Fixar ou soltar item", 84.0, 52.0, sel!(clipPin:)), ("Apagar item", 32.0, 32.0, sel!(clipDelete:))] {
+                    let button = click(mtm, rect(H, W - PAD - x, top + r as f64 * 40.0, w, 34.0), title, r);
+                    page.addSubview(&button);
+                    actions.push((button, action));
+                }
             }
             page.addSubview(&clip_pager);
             for (n, text) in ["‹", "›"].iter().enumerate() {
@@ -1329,17 +1617,34 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
                 proc_rows.push(ProcRow { labels: [name, mem, cpu], quit });
             }
         }
+        if i == LOGIN {
+            let pane = rect(H, W - PAD - 140.0, 14.0, 140.0, 28.0);
+            page.addSubview(&pill(mtm, pane, "Ajustes do Sistema", GRAPHITE, CLOUD).0);
+            let button = click(mtm, pane, "Abrir os Itens de Início nos Ajustes do Sistema", Q_LOGIN_PANE);
+            page.addSubview(&button);
+            actions.push((button, sel!(quick:)));
+            agent_rows = rows(mtm, &page, top, AGENT_ROWS, 28.0, 70.0, "Ligar ou desligar", sel!(agentToggle:), &mut actions);
+            page.addSubview(&agent_pager);
+            let more = rect(H, PAD + 150.0, 554.0, 130.0, 24.0);
+            page.addSubview(&pill(mtm, more, "Incluir apps", GRAPHITE, CLOUD).0);
+            let button = click(mtm, more, "Listar também os apps de Abrir ao iniciar sessão", Q_LOGIN_APPS);
+            page.addSubview(&button);
+            actions.push((button, sel!(quick:)));
+            for (n, text) in ["‹", "›"].iter().enumerate() {
+                let frame = rect(H, W - PAD - 60.0 + n as f64 * 32.0, 554.0, 28.0, 24.0);
+                page.addSubview(&pill(mtm, frame, text, GRAPHITE, CLOUD).0);
+                let button = click(mtm, frame, if n == 0 { "Página anterior" } else { "Próxima página" }, n);
+                page.addSubview(&button);
+                actions.push((button, sel!(agentPage:)));
+            }
+        }
         if i == SETTINGS {
-            set_rows = rows(mtm, &page, top, SETTINGS_ROWS.len(), 42.0, 120.0, "Ajuste", sel!(quick:), &mut actions);
+            set_rows = rows(mtm, &page, top, SETTINGS_ROWS.len(), 30.0, 130.0, "Ajuste", sel!(quick:), &mut actions);
             for (row, title) in set_rows.iter().zip(SETTINGS_ROWS) {
                 row.main.setStringValue(&NSString::from_str(title));
             }
-            let note = format!(
-                "{} abre o histórico com busca: ↩ ou clique cola, ⌘1–9 cola direto, ⌘⌫ apaga o item.\n\n{} alterna as janelas: ←/→ navega, M minimiza, W fecha, Q encerra o app.\n\nAtalhos, tamanho do histórico e apps ignorados ficam no config.toml e valem ao reabrir o Vupt.\n\n⌘Q tira o Vupt do Dock; ele continua na barra de menus. Abrir o app de novo devolve o ícone.",
-                cfg.clipboard_hotkey.text(),
-                cfg.switcher_hotkey.text(),
-            );
-            let note = label(mtm, &note, 12.0, false, MUTED, rect(H, PAD, 356.0, BAR_W, 220.0));
+            let note = "Janelas: ⌃⌥← e ⌃⌥→ metade da tela, ⌃⌥↑ tela toda, ⌃⌥↓ outro monitor.\nHistórico: ↩ cola, ⌘1–9 cola direto, ⌘P fixa, ⌘⌫ apaga.\nAlternador: ←/→ navega, M minimiza, W fecha, Q encerra o app.\n\n⌘Q tira o Vupt do Dock; ele segue na barra de menus. O resto fica no config.toml e vale ao reabrir.";
+            let note = label(mtm, note, 12.0, false, MUTED, rect(H, PAD, top + SETTINGS_ROWS.len() as f64 * 36.0 + 4.0, BAR_W, 140.0));
             note.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
             page.addSubview(&note);
         }
@@ -1363,11 +1668,17 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
         win_rows,
         wins: RefCell::new(Vec::new()),
         clip_rows,
+        clip_pins,
         clip_offset: Cell::new(0),
         clip_pager,
         clip_clear,
         clear_armed: Cell::new(false),
         set_rows,
+        agent_rows,
+        agents: RefCell::new(Vec::new()),
+        agent_offset: Cell::new(0),
+        agent_pager,
+        login_rx: RefCell::default(),
         mem_head,
         mem_stats,
         bar,
@@ -1390,6 +1701,7 @@ fn build(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NSSta
         scanned: Cell::new(false),
         mode: Cell::new(0),
         rx: RefCell::new(None),
+        detail_rx: RefCell::new(None),
     });
     let controller: Retained<Controller> = unsafe { msg_send![super(this), init] };
     for (button, action) in &actions {
@@ -1438,6 +1750,19 @@ define_class!(
         #[unsafe(method(statusClicked:))]
         fn status_clicked(&self, sender: Option<&AnyObject>) {
             let _: () = unsafe { msg_send![&*controller(), statusClicked: sender] };
+        }
+
+        /// Disco quase cheio vira um "!" ao lado do ícone da barra, com o espaço livre na dica.
+        #[unsafe(method(diskCheck:))]
+        fn disk_check(&self, _timer: Option<&AnyObject>) {
+            let Some(button) = self.ivars().item.button(self.mtm()).filter(|button| button.image().is_some()) else {
+                return;
+            };
+            let low = disk().filter(|(free, total)| sys::disk_low(*free, *total));
+            button.setTitle(if low.is_some() { ns_string!("!") } else { ns_string!("") });
+            button.setImagePosition(if low.is_some() { NSCellImagePosition::ImageLeft } else { NSCellImagePosition::ImageOnly });
+            let tip = low.map(|(free, _)| NSString::from_str(&format!("Disco quase cheio: {} livres", sys::human(free))));
+            button.setToolTip(tip.as_deref());
         }
 
         /// "Sair do Vupt" antes de o painel existir: nada a fechar, só sai.
@@ -1494,11 +1819,29 @@ pub fn init(mtm: MainThreadMarker, menu: &NSMenu, app: &NSApplication, item: &NS
     menu.addItem(&open);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+    // Uma leitura do espaço livre a cada 10 minutos (e uma agora): não chega a pesar.
+    let timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(600.0, &stub, sel!(diskCheck:), None, true)
+    };
+    timer.fire();
+
     STUB.with(|s| s.set(stub).ok());
 }
 
 pub fn show() {
     controller().show();
+}
+
+/// Abre direto no Armazenamento: a limpeza é sempre escolhida na lista.
+pub fn show_storage() {
+    let c = controller();
+    c.show();
+    c.select(STORAGE);
+}
+
+/// Do event tap: a tecla apertada enquanto o painel esperava um atalho novo.
+pub fn hotkey_pressed(which: usize, new: Option<config::Hotkey>) {
+    controller().hotkey_pressed(which, new);
 }
 
 /// Só para conferir o layout sem permissão de gravação de tela:
@@ -1508,7 +1851,7 @@ pub fn snapshot(dir: &str) {
         let c = &controller();
         let ivars = c.ivars();
         let Some(view) = ivars.panel.contentView() else { return };
-        let save = |name: &str| {
+        let save_view = |view: &NSView, name: &str| {
             let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(view.bounds()) else { return };
             view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);
             let png = unsafe {
@@ -1531,11 +1874,26 @@ pub fn snapshot(dir: &str) {
                 }
             }
         };
+        let save = |name: &str| save_view(&view, name);
+        if let Some(grid) = switcher::snapshot_view(c.mtm()) {
+            save_view(&grid, "alternador");
+        }
+        if let Some(view) = clipboard::snapshot_view() {
+            save_view(&view, "historico");
+        }
+        for (name, query) in [("paleta", ""), ("paleta-busca", "ca")] {
+            if let Some(view) = palette::snapshot_view(query) {
+                save_view(&view, name);
+            }
+        }
         // Caches e apps de verdade; sem varrer Documentos etc.
         let home = home();
+        // Pastas de projeto: só as da pasta de onde a conferência roda (o `target` deste repo).
+        let here = std::env::current_dir().unwrap_or_default();
         ivars.scan.replace([
             sys::caches(&home, MIN_CACHE, LIST_MAX),
             Vec::new(),
+            sys::project_dirs(&here, MIN_CACHE, LIST_MAX),
             sys::apps(&sys::app_dirs(&home), LIST_MAX),
             Vec::new(),
         ]);
@@ -1547,6 +1905,9 @@ pub fn snapshot(dir: &str) {
             save(&index.to_string());
         }
         c.select(STORAGE);
+        ivars.mode.set(PROJECTS);
+        c.render_storage(None);
+        save("projetos");
         ivars.mode.set(APPS);
         c.render_storage(None);
         save("apps");
@@ -1554,6 +1915,11 @@ pub fn snapshot(dir: &str) {
         // pastas enormes e leva minutos.
         if !ivars.scan.borrow()[APPS].is_empty() {
             c.open_app(0);
+            // Aqui pode esperar: não há ninguém usando o painel.
+            let pending = ivars.detail_rx.take();
+            if let Some(detail) = pending.and_then(|rx| rx.recv().ok()) {
+                c.show_detail(detail);
+            }
             save("detalhe");
         }
     }

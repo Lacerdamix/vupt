@@ -32,6 +32,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSAppleEventsUsageDescription</key><string>O Vupt lista e desliga os apps que abrem no login quando você pede.</string>
 <key>NSDesktopFolderUsageDescription</key><string>O Vupt lista os maiores arquivos desta pasta quando você clica em Analisar.</string>
 <key>NSDocumentsFolderUsageDescription</key><string>O Vupt lista os maiores arquivos desta pasta quando você clica em Analisar.</string>
 <key>NSDownloadsFolderUsageDescription</key><string>O Vupt lista os maiores arquivos desta pasta quando você clica em Analisar.</string>
@@ -43,7 +44,13 @@ PLIST
 ID=${VUPT_SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}
 # Runtime protegido: sem ele, qualquer processo injetaria uma dylib (DYLD_INSERT_LIBRARIES)
 # e herdaria a permissão de Acessibilidade do Vupt.
-codesign --force --options runtime --sign "${ID:--}" "$APP"
+# O runtime protegido só deixa falar com o System Events (apps do login) com este direito.
+cat > target/vupt.entitlements <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>
+PLIST
+codesign --force --options runtime --entitlements target/vupt.entitlements --sign "${ID:--}" "$APP"
 codesign --verify --strict "$APP"
 echo "ok: $APP ($(du -sh "$APP" | cut -f1)), assinatura: ${ID:-ad-hoc}"
 

@@ -4,6 +4,7 @@
 mod clipboard;
 mod config;
 mod hotkeys;
+mod palette;
 mod permissions;
 mod store;
 mod switcher;
@@ -64,7 +65,6 @@ fn main() {
         menu.addItem(&warn);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
-    config::sync_login_item();
     // Sem alvo, a ação sobe até o delegate do app (window.rs), que sai de verdade.
     let quit = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -80,6 +80,9 @@ fn main() {
         window::snapshot(&dir);
         return;
     }
+    // Depois da conferência, que não pode mexer em nada: isto regrava o item de login.
+    config::sync_login_item();
+    hotkeys::listen();
     permissions::when_trusted(hotkeys::install);
 
     if !background {

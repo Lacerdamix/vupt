@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use objc2_core_graphics::CGEventFlags;
 
@@ -18,6 +18,8 @@ const DEFAULT: &str = r#"# Vupt. Reinicie o app depois de editar.
 [clipboard]
 enabled = true
 hotkey = "cmd+shift+v"
+# Cola o que está copiado só como texto, sem formatação.
+plain_hotkey = "cmd+alt+shift+v"
 max_items = 200
 poll_ms = 400
 # Apps cujas cópias nunca entram no histórico (bundle id).
@@ -30,6 +32,15 @@ enabled = true
 hotkey = "alt+tab"
 include_minimized = true
 show_window_titles = true
+
+# Busca que abre apps, troca de janela, cola do histórico e faz ações do Vupt.
+[palette]
+enabled = true
+hotkey = "cmd+shift+k"
+
+# Arruma a janela em uso: ⌃⌥ com as setas (metades, tela cheia, outra tela).
+[windows]
+enabled = true
 
 [general]
 launch_at_login = false
@@ -62,19 +73,95 @@ impl Hotkey {
             key => key.to_uppercase(),
         }
     }
+
+    /// Como o atalho é escrito no config.toml: `"cmd+shift+v"`. `None` se a tecla não tem nome.
+    fn toml(&self) -> Option<String> {
+        let key = KEYS.iter().find(|(_, code)| *code == self.keycode)?.0;
+        let mut parts: Vec<&str> = [
+            (CGEventFlags::MaskControl, "ctrl"),
+            (CGEventFlags::MaskAlternate, "alt"),
+            (CGEventFlags::MaskShift, "shift"),
+            (CGEventFlags::MaskCommand, "cmd"),
+        ]
+        .iter()
+        .filter(|(flag, _)| self.mods.contains(*flag))
+        .map(|(_, name)| *name)
+        .collect();
+        parts.push(key);
+        Some(format!("\"{}\"", parts.join("+")))
+    }
+}
+
+/// Qual atalho, em `hotkey_of` e `set_hotkey`.
+pub const HOT_CLIP: usize = 0;
+pub const HOT_SWITCH: usize = 1;
+pub const HOT_PALETTE: usize = 2;
+pub const HOT_PLAIN: usize = 3;
+/// Onde cada um mora no config.toml, na ordem de `HOT_*`.
+const HOT_KEYS: [(&str, &str); 4] =
+    [("clipboard", "hotkey"), ("switcher", "hotkey"), ("palette", "hotkey"), ("clipboard", "plain_hotkey")];
+
+/// Os atalhos em uso: começam nos do config.toml e mudam pelo painel, sem reiniciar.
+static HOTKEYS: Mutex<Option<[Hotkey; 4]>> = Mutex::new(None);
+
+fn with_hotkeys<T>(f: impl FnOnce(&mut [Hotkey; 4]) -> T) -> T {
+    f(HOTKEYS.lock().unwrap().get_or_insert_with(|| {
+        let c = get();
+        [c.clipboard_hotkey, c.switcher_hotkey, c.palette_hotkey, c.plain_hotkey]
+    }))
+}
+
+pub fn hotkey_of(which: usize) -> Hotkey {
+    with_hotkeys(|keys| keys[which])
+}
+
+/// O atalho serve? Devolve como ele fica no config.toml, ou o motivo para mostrar à pessoa.
+fn check_hotkey(which: usize, new: Hotkey, others: &[Hotkey]) -> Result<String, &'static str> {
+    let strong = CGEventFlags::MaskCommand | CGEventFlags::MaskAlternate | CGEventFlags::MaskControl;
+    // O alternador ignora o ⇧, então ⌥Tab e ⌥⇧Tab são o mesmo atalho para ele.
+    let no_shift = |h: Hotkey| (h.keycode, h.mods.difference(CGEventFlags::MaskShift));
+    if new.mods.intersection(strong).is_empty() {
+        return Err("Segure ⌘, ⌥ ou ⌃ junto com a tecla.");
+    }
+    if which == HOT_SWITCH && new.mods.contains(CGEventFlags::MaskShift) {
+        return Err("No alternador o ⇧ inverte o sentido: escolha um atalho sem ele.");
+    }
+    if others.iter().any(|other| no_shift(new) == no_shift(*other)) {
+        return Err("O Vupt já usa esse atalho em outra função.");
+    }
+    new.toml().ok_or("Essa tecla não serve: use letra, número, Tab ou Espaço.")
+}
+
+/// Troca o atalho agora e grava no config.toml. O erro é o texto para a pessoa.
+/// ponytail: não confere atalhos do sistema nem de outros apps (⌘C, ⌘Espaço); quem escolhe
+/// um desses troca de novo pelo painel.
+pub fn set_hotkey(which: usize, new: Hotkey) -> Result<(), &'static str> {
+    let others: Vec<Hotkey> = (0..HOT_KEYS.len()).filter(|i| *i != which).map(hotkey_of).collect();
+    let value = check_hotkey(which, new, &others)?;
+    let (section, key) = HOT_KEYS[which];
+    if !save(section, key, &value) {
+        return Err("Não deu para gravar o config.toml.");
+    }
+    with_hotkeys(|keys| keys[which] = new);
+    Ok(())
 }
 
 pub struct Config {
     pub clipboard_enabled: bool,
-    pub clipboard_hotkey: Hotkey,
+    /// O da partida; o em uso vem de `hotkey_of`.
+    clipboard_hotkey: Hotkey,
+    plain_hotkey: Hotkey,
     pub max_items: usize,
     pub poll_secs: f64,
     pub ignore_apps: Vec<String>,
     pub ignore_concealed: bool,
     pub switcher_enabled: bool,
-    pub switcher_hotkey: Hotkey,
+    switcher_hotkey: Hotkey,
     pub include_minimized: bool,
     pub show_window_titles: bool,
+    pub palette_enabled: bool,
+    palette_hotkey: Hotkey,
+    pub arrange_enabled: bool,
     pub launch_at_login: bool,
     /// Algo no arquivo não foi entendido. O clipboard fica desligado: sem saber o que o
     /// dono pediu (apps ignorados, desligar a captura), não se guarda nada.
@@ -207,6 +294,7 @@ impl Config {
         let mut config = Config {
             clipboard_enabled: flag("clipboard.enabled"),
             clipboard_hotkey: get(&user, &default, "clipboard.hotkey", &bad, hotkey),
+            plain_hotkey: get(&user, &default, "clipboard.plain_hotkey", &bad, hotkey),
             max_items: number("clipboard.max_items").max(1),
             // Piso de 100 ms: abaixo disso é só CPU gasta.
             poll_secs: number("clipboard.poll_ms").max(100) as f64 / 1000.0,
@@ -216,6 +304,9 @@ impl Config {
             switcher_hotkey: get(&user, &default, "switcher.hotkey", &bad, switcher_hotkey),
             include_minimized: flag("switcher.include_minimized"),
             show_window_titles: flag("switcher.show_window_titles"),
+            palette_enabled: flag("palette.enabled"),
+            palette_hotkey: get(&user, &default, "palette.hotkey", &bad, hotkey),
+            arrange_enabled: flag("windows.enabled"),
             launch_at_login: flag("general.launch_at_login"),
             config_error: false,
         };
@@ -236,32 +327,46 @@ pub fn login_item() -> bool {
     agent_path().exists()
 }
 
-/// Liga ou desliga o abrir no login agora e grava a escolha no config.toml,
-/// trocando só a linha `launch_at_login` (o resto do arquivo fica como o dono deixou).
-pub fn set_login_item(on: bool) {
-    let path = home().join(".config/vupt/config.toml");
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let line = format!("launch_at_login = {on}");
-        let mut found = false;
-        let mut lines: Vec<String> = text
-            .lines()
-            .map(|l| {
-                if l.trim_start().starts_with("launch_at_login") {
-                    found = true;
-                    line.clone()
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect();
-        if !found {
-            lines.push("[general]".to_string());
-            lines.push(line);
+/// O texto do config com `chave = valor` trocado dentro da seção; o resto fica como o dono
+/// deixou. Se a chave não existe, entra no fim, com a seção de novo.
+fn with_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let line = format!("{key} = {value}");
+    let (mut current, mut found) = ("", false);
+    let mut lines: Vec<String> = Vec::new();
+    for l in text.lines() {
+        let t = l.trim();
+        if let Some(name) = t.strip_prefix('[').and_then(|t| t.split(']').next()) {
+            current = name.trim();
+        } else if current == section && !found && t.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
+            found = true;
+            lines.push(line.clone());
+            continue;
         }
-        if let Err(e) = std::fs::write(&path, lines.join("\n") + "\n") {
+        lines.push(l.to_string());
+    }
+    if !found {
+        lines.push(format!("[{section}]"));
+        lines.push(line);
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Grava uma escolha feita pelo painel no config.toml. `false` se não deu.
+fn save(section: &str, key: &str, value: &str) -> bool {
+    let path = home().join(".config/vupt/config.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else { return false };
+    match std::fs::write(&path, with_value(&text, section, key, value)) {
+        Ok(()) => true,
+        Err(e) => {
             eprintln!("vupt: não deu para gravar {}: {e}", path.display());
+            false
         }
     }
+}
+
+/// Liga ou desliga o abrir no login agora e grava a escolha no config.toml.
+pub fn set_login_item(on: bool) {
+    save("general", "launch_at_login", &on.to_string());
     write_login_item(on);
 }
 
@@ -333,5 +438,27 @@ mod tests {
         assert!(c.config_error && !c.clipboard_enabled);
         assert!(!Config::from_toml("[clipboard]\nmax_items = 9\n").config_error);
         assert!(switcher_hotkey("\"alt+shift+tab\"").is_none());
+    }
+
+    #[test]
+    fn atalho_trocado_pelo_painel() {
+        let (cmd, alt, shift) = (CGEventFlags::MaskCommand, CGEventFlags::MaskAlternate, CGEventFlags::MaskShift);
+        let key = |keycode, mods| Hotkey { keycode, mods };
+        let (clip, tab) = (key(9, cmd | shift), key(48, alt));
+        assert_eq!(check_hotkey(HOT_CLIP, key(11, cmd | shift), &[tab]).unwrap(), "\"shift+cmd+b\"");
+        // O que o painel grava, o leitor entende de volta.
+        assert_eq!(hotkey(&check_hotkey(HOT_SWITCH, key(50, alt), &[clip]).unwrap()), Some(key(50, alt)));
+        assert!(check_hotkey(HOT_CLIP, key(9, shift), &[tab]).is_err()); // só ⇧: engoliria o V maiúsculo
+        assert!(check_hotkey(HOT_SWITCH, key(48, alt | shift), &[clip]).is_err());
+        assert!(check_hotkey(HOT_CLIP, key(48, alt | shift), &[tab]).is_err()); // o alternador pegaria antes
+        assert!(check_hotkey(HOT_SWITCH, key(9, cmd), &[clip]).is_err());
+        assert!(check_hotkey(HOT_CLIP, key(122, cmd), &[tab]).is_err()); // F1 não tem nome no arquivo
+
+        let text = "# meu\n[clipboard]\nhotkey = \"cmd+shift+v\" # antigo\nmax_items = 9\n[switcher] # x\nhotkey = \"alt+tab\"\n";
+        let out = with_value(text, "switcher", "hotkey", "\"alt+`\"");
+        assert_eq!(out, text.replace("\"alt+tab\"", "\"alt+`\""));
+        let c = Config::from_toml(&with_value(&out, "general", "launch_at_login", "true"));
+        assert!(c.launch_at_login && !c.config_error && c.max_items == 9);
+        assert_eq!((c.clipboard_hotkey, c.switcher_hotkey), (clip, key(50, alt)));
     }
 }
